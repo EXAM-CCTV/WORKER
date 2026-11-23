@@ -299,6 +299,20 @@ class Poller:
                 except Exception as e:
                     logger.error(f"[session] {key}: could not rewrite session file after pruning: {e}")
 
+    def live_member_ids(self, exec_key):
+        """The backend assignment ids a running job stands for.
+
+        A shift session: its CURRENT members, including analytics that joined after the launch.
+        group_members holds only the launch-time list. 23 Nov 2026: the Shift 2 session launched at 12:00 with
+        Monitor Tampering alone (window to 13:45); ten analytics (13:30-14:30) joined at 13:30. At 13:45 the stop
+        checks still looked only at [Monitor Tampering], saw it COMPLETED, and the backend's STOP for it killed the
+        whole session, ending the ten live analytics 45 minutes early on every worker.
+        """
+        rec = (getattr(self, "sessions", None) or {}).get(exec_key)
+        if rec and rec.get("members"):
+            return [str(m) for m in rec["members"].keys()]
+        return list(self.group_members.get(exec_key, [exec_key]))
+
     def _session_merge(self, assignment):
         """Merge this poll's members into the session record and rewrite its file. Returns the record."""
         key = str(assignment["id"])
@@ -307,6 +321,8 @@ class Poller:
         self._session_write(key, rec)
         assignment["_session_file"] = rec["file"]
         assignment["_member_ids"] = list(rec["members"].keys())
+        if key in self.running_scripts:                 # joined a running session: it now stands for them too
+            self.group_members[key] = list(assignment["_member_ids"])
         # the run lasts from the first window's start to the last window's end
         rec["shift_end"] = max(rec.get("shift_end") or 0, assignment.get("_shift_end") or 0)
         ends = [m["end"] for m in rec["members"].values() if m.get("end")] + ([rec["shift_end"]] if rec["shift_end"] else [])
@@ -421,7 +437,7 @@ class Poller:
             try:
                 # A grouped detection job's key ("grp-…") is not a real backend
                 # execution — check its member executions instead.
-                member_ids = self.group_members.get(execution_id, [execution_id])
+                member_ids = self.live_member_ids(execution_id)
                 # A shift session runs many analytics; one stopped analytic must not stop the others (28 Oct 2026:
                 # Stop on one script stopped all 18). _session_prune drops a cancelled analytic's window; the session
                 # job itself stops only when every member that is not finished is cancelled.

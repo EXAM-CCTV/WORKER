@@ -38,6 +38,7 @@ class LifecycleReconciler:
         self.headers = {"X-API-Key": API_KEY}
         self._task = None
         self._stopping = False
+        self._session_noted = {}   # session key -> finished member ids already logged (log once per change)
 
     def _running_assignments(self):
         """
@@ -52,7 +53,9 @@ class LifecycleReconciler:
 
         mapping = {}
         for exec_key in list(getattr(poller_service, "running_scripts", set())):
-            members = poller_service.group_members.get(exec_key, [exec_key])
+            # current members of a shift session (analytics that joined after the launch too), not the
+            # launch-time list: see PollerService.live_member_ids (23 Nov 2026)
+            members = poller_service.live_member_ids(exec_key)
             # A shift session keeps the finished windows of its earlier runs / earlier analytics in its member
             # list, and the backend orders STOP for any member that is COMPLETED. 28 Oct 2026: a second run on
             # the same shift joined the session whose first run (assignment 9771) had completed -> the new run
@@ -85,13 +88,35 @@ class LifecycleReconciler:
 
         # Kill each local execution at most once per pass, even if several of its
         # member assignments are told to stop.
-        to_stop = {}
+        # A shift session is different: its analytics have their own windows (the pipeline starts and ends each
+        # one itself), so ONE finished analytic must not stop the others. It is stopped only when the backend
+        # says STOP for every member asked about. 23 Nov 2026: Monitor Tampering (to 13:45) finished and its
+        # STOP killed ten analytics running to 14:30. Workers that are not the main worker never mark members
+        # done locally, so this rule (not the local "done" filter above) is what protects them.
+        from app.poller import poller_service
+        sessions = getattr(poller_service, "sessions", None) or {}
+        asked = {}
+        for aid, key in mapping.items():
+            asked.setdefault(key, set()).add(aid)
+        stops = {}
         for item in payload.get("desired", []):
             if str(item.get("action", "")).upper() != "STOP":
                 continue
-            exec_key = mapping.get(int(item["assignment_id"]))
-            if exec_key is not None and exec_key not in to_stop:
-                to_stop[exec_key] = item
+            aid = int(item["assignment_id"])
+            exec_key = mapping.get(aid)
+            if exec_key is not None:
+                stops.setdefault(exec_key, {})[aid] = item
+        to_stop = {}
+        for exec_key, items in stops.items():
+            if exec_key in sessions and set(items) != asked.get(exec_key, set()):
+                live = sorted(asked.get(exec_key, set()) - set(items))
+                if self._session_noted.get(exec_key) == frozenset(items):
+                    continue
+                self._session_noted[exec_key] = frozenset(items)
+                logger.info(f"lifecycle: {exec_key}: {len(items)} analytic(s) finished, {len(live)} still in their "
+                            f"window ({live[:5]}{'…' if len(live) > 5 else ''}) — session keeps running")
+                continue
+            to_stop[exec_key] = next(iter(items.values()))
 
         for exec_key, item in to_stop.items():
             logger.warning(
