@@ -11,12 +11,33 @@ from app.script_runner import script_runner
 from app.camera_distributor import should_process_camera
 
 WORKER_ID = os.environ.get("WORKER_ID", "worker-0")
-# Only the main worker writes RUNNING/COMPLETED status back (feeds the Executions tab).
-# A single-worker stack (uat/dev) has a differently named worker, so allow an env override.
-IS_MAIN_WORKER = (
+# Only the main worker writes RUNNING/COMPLETED/FAILED status back (feeds the Executions tab). Exactly ONE worker in
+# the fleet may do it, and no worker needs special configuration for it: every Fleet worker runs the same image
+# with the same settings, and the BACKEND elects the main one (the lowest worker id among the healthy workers) and
+# tells each worker in its register / heartbeat reply (app/fleet_agent.py calls set_elected_main). If the main worker
+# dies the next one takes over within about a minute. Deploying more servers needs no change anywhere.
+# Explicit, non-Fleet ways still work and win (the election then stands down, see backend services/fleet.js):
+#   - the legacy worker names worker-0 / main;
+#   - IS_MAIN_WORKER=1 in a worker's own env (a single-worker stack: uat/dev).
+EXPLICIT_MAIN_WORKER = (
     WORKER_ID in ("worker-0", "main")
     or os.environ.get("IS_MAIN_WORKER", "").strip().lower() in ("1", "true", "yes")
 )
+_elected_main = False
+
+
+def set_elected_main(value) -> None:
+    """Called by the Fleet agent with the backend's decision (every register / heartbeat reply)."""
+    global _elected_main
+    value = bool(value)
+    if value != _elected_main:
+        logger.info(f"fleet: this worker is {'now' if value else 'no longer'} the main worker (writes assignment status)")
+    _elected_main = value
+
+
+def is_main_worker() -> bool:
+    return EXPLICIT_MAIN_WORKER or _elected_main
+
 
 # Capture-once scaling: collapse all of a shift's detection analytics into ONE
 # master_pipeline process per worker (shared YOLO, fan-out to every analytic)
@@ -278,6 +299,20 @@ class Poller:
                 except Exception as e:
                     logger.error(f"[session] {key}: could not rewrite session file after pruning: {e}")
 
+    def live_member_ids(self, exec_key):
+        """The backend assignment ids a running job stands for.
+
+        A shift session: its CURRENT members, including analytics that joined after the launch.
+        group_members holds only the launch-time list. 23 Nov 2026: the Shift 2 session launched at 12:00 with
+        Monitor Tampering alone (window to 13:45); ten analytics (13:30-14:30) joined at 13:30. At 13:45 the stop
+        checks still looked only at [Monitor Tampering], saw it COMPLETED, and the backend's STOP for it killed the
+        whole session, ending the ten live analytics 45 minutes early on every worker.
+        """
+        rec = (getattr(self, "sessions", None) or {}).get(exec_key)
+        if rec and rec.get("members"):
+            return [str(m) for m in rec["members"].keys()]
+        return list(self.group_members.get(exec_key, [exec_key]))
+
     def _session_merge(self, assignment):
         """Merge this poll's members into the session record and rewrite its file. Returns the record."""
         key = str(assignment["id"])
@@ -286,6 +321,8 @@ class Poller:
         self._session_write(key, rec)
         assignment["_session_file"] = rec["file"]
         assignment["_member_ids"] = list(rec["members"].keys())
+        if key in self.running_scripts:                 # joined a running session: it now stands for them too
+            self.group_members[key] = list(assignment["_member_ids"])
         # the run lasts from the first window's start to the last window's end
         rec["shift_end"] = max(rec.get("shift_end") or 0, assignment.get("_shift_end") or 0)
         ends = [m["end"] for m in rec["members"].values() if m.get("end")] + ([rec["shift_end"]] if rec["shift_end"] else [])
@@ -295,7 +332,7 @@ class Poller:
 
     async def _session_status_tick(self):
         """Each member of a running session: RUNNING at its own start, COMPLETED at its own end."""
-        if not (SHIFT_SESSION and IS_MAIN_WORKER):
+        if not (SHIFT_SESSION and is_main_worker()):
             return
         now = time.time()
         for key, rec in list(self.sessions.items()):
@@ -400,7 +437,7 @@ class Poller:
             try:
                 # A grouped detection job's key ("grp-…") is not a real backend
                 # execution — check its member executions instead.
-                member_ids = self.group_members.get(execution_id, [execution_id])
+                member_ids = self.live_member_ids(execution_id)
                 # A shift session runs many analytics; one stopped analytic must not stop the others (28 Oct 2026:
                 # Stop on one script stopped all 18). _session_prune drops a cancelled analytic's window; the session
                 # job itself stops only when every member that is not finished is cancelled.
@@ -497,7 +534,7 @@ class Poller:
                 # late/restarted workers can finish their camera shard (see
                 # run_assignment); this closes it once the window is over so it
                 # doesn't linger as RUNNING forever.
-                if IS_MAIN_WORKER:
+                if is_main_worker():
                     for a in running_data:
                         aid = str(a["id"])
                         if (self._is_vision(a)
@@ -671,7 +708,7 @@ class Poller:
             logger.info(f"▶ Running assignment {assignment_id}: {assignment.get('task_name', 'Unknown task')}")
 
             # Only main worker updates global status to RUNNING
-            if IS_MAIN_WORKER:
+            if is_main_worker():
                 await self._update_status_all(assignment, "RUNNING")
 
             # Claim the camera shards this worker will own (plan §4.2). No-op
@@ -717,13 +754,13 @@ class Poller:
             # stragglers catch up via /executions/running; a sweep (see poll())
             # marks it COMPLETED once the window ends. Non-vision detectors re-run
             # every frequency cycle, so they still complete immediately.
-            if IS_MAIN_WORKER and (not is_vision or self._shift_window_closed(assignment)):
+            if is_main_worker() and (not is_vision or self._shift_window_closed(assignment)):
                 await self._update_status_all(assignment, "COMPLETED", {"result_data": result})
 
         except Exception as e:
             if "__TIMEOUT_COMPLETED__" in str(e):
                 logger.info(f"✔ Assignment {assignment_id} timed out after duration — marking COMPLETED")
-                if IS_MAIN_WORKER:
+                if is_main_worker():
                     await self._update_status_all(assignment, "COMPLETED", {"result_data": {"note": "Script ran for full duration"}})
                 # A clean duration-timeout is a successful run.
                 self._crash_tracker.pop(assignment_id, None)
@@ -735,7 +772,7 @@ class Poller:
                 if is_vision:
                     # Vision is one-shot (completed_scripts) — a crash here is
                     # terminal, same as before.
-                    if IS_MAIN_WORKER:
+                    if is_main_worker():
                         await self._update_status_all(assignment, "FAILED", {"error_log": str(e)})
                 else:
                     # --- Crash backoff: track failures for restartable detectors ---
@@ -767,7 +804,7 @@ class Poller:
                     # FAILED, which getPending/getRunning both exclude, so it was
                     # never picked up again for the rest of its window.
                     window_closed = self._shift_window_closed(assignment)
-                    if IS_MAIN_WORKER:
+                    if is_main_worker():
                         if quarantined or window_closed:
                             await self._update_status_all(assignment, "FAILED", {"error_log": str(e)})
                         else:
