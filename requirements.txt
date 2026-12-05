@@ -27,6 +27,15 @@ torchvision>=0.15.0
 # defaults to yolo26m.pt/yolo26n.pt, so the floor must cover that.
 ultralytics>=8.4.0,<9.0.0
 
+# Dec 2026 (Tablet-Integration):
+#   tablet / phone_tablet   OWLv2 (google/owlv2-base-patch16-ensemble, from the local HF cache)
+#   proximity_cubicle       Depth-Anything-V2-Small (HF), ByteTrack (lap), OpenAI CLIP ViT-L/14 (~/.cache/clip)
+transformers>=5.5.1          # version pinned in constraints.txt
+lap>=0.5.12
+ftfy>=6.1
+regex
+clip @ git+https://github.com/openai/CLIP.git
+
 # Database
 pymysql>=1.1.0
 cryptography>=41.0.0

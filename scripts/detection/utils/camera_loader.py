@@ -87,6 +87,13 @@ SCRIPT_CLASSIFICATION_MAP = {
 
     # Monitor moved / lifted / carried away -> Computer Lab (rooms with monitors)
     "monitor_tamper":  ["computer lab"],
+
+    # Dec 2026 (Tablet-Integration) - variants chosen per exam, same camera types as the detection they replace:
+    # phone for tablet exams (phone_tablet_det.py) and the cubicle proximity system (proximity_cubicle_det.py)
+    "phone_tablet":    ["computer lab", "inside classroom", "server room", "strong room"],
+    "proximity_cubicle": ["computer lab", "inside classroom"],
+    # Exam tablet left its desk (tablet_det.py) -> rooms where candidates sit with tablets
+    "tablet":          ["computer lab", "inside classroom"],
 }
 
 # The "Camera Type" dropdown on the Add Script dialog offers the SOP group names

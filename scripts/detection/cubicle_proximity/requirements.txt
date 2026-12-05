@@ -1,0 +1,18 @@
+# Versions this package was developed and tested with (Python 3.12.3, CUDA GPU: NVIDIA L4).
+# Newer versions will very likely work; these are the known-good ones.
+torch==2.11.0
+torchvision==0.26.0
+ultralytics==8.4.46          # YOLO11 detector + pose, ByteTrack (needs `lap`)
+lap==0.5.13
+transformers==5.8.0          # Depth-Anything-V2 depth pipeline
+opencv-python==4.13.0.92
+numpy==2.3.5
+pillow==12.2.0
+scipy==1.17.1
+# OpenAI CLIP (image encoder for the staff/candidate classifier)
+ftfy==6.3.1
+regex==2026.5.9
+git+https://github.com/openai/CLIP.git
+# only for tools/train_role_head.py (retraining); not needed to run the system
+scikit-learn==1.8.0
+# system binaries: ffmpeg + ffprobe (file decoding, evaluation tools)

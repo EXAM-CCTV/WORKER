@@ -112,6 +112,8 @@ class Settings:
     # UP + already labelled RTSP camera -> Accessible + newest frame in the Cameras tab (uptime/promote.py)
     promote_to_cameras: bool = True
     classification_frames_root: str = "/data/nfs/cctv_images/classification_frames"
+    # Dec 2026: re-promote the same camera at most this often (0 = every UP check)
+    promote_min_interval_s: float = 600.0
 
     # Ops
     http_host: str = "127.0.0.1"
@@ -180,6 +182,7 @@ def load(env_file: str | os.PathLike | None = None) -> Settings:
         frames_root=_str("FRAMES_ROOT", "/data/nfs/cctv_images/uptime_frames"),
         promote_to_cameras=_bool("PROMOTE_TO_CAMERAS", True),
         classification_frames_root=_str("CLASSIFICATION_FRAMES_ROOT", "/data/nfs/cctv_images/classification_frames"),
+        promote_min_interval_s=_float("PROMOTE_MIN_INTERVAL_S", 600.0),
         shard_index=shard_index,
         shard_count=shard_count,
         worker_id=_first("UPTIME_WORKER_ID", "WORKER_NAME", "WORKER_ID"),

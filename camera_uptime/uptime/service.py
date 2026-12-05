@@ -74,6 +74,9 @@ class Service:
         self.workers: list[threading.Thread] = []
         # Frame save + result record run here, so a slow NFS write never holds a check thread.
         self.recorder = ThreadPoolExecutor(max_workers=s.frame_save_threads, thread_name_prefix="uptime-record")
+        # Dec 2026: camera key -> time of its last promote (see _promote_due)
+        self._last_promote: dict[str, float] = {}
+        self._last_promote_lock = threading.Lock()
         self._record_backlog = 0
         self._backlog_lock = threading.Lock()
         self.started_at = now_ist()
@@ -368,6 +371,20 @@ class Service:
             with self._backlog_lock:
                 self._record_backlog -= 1
 
+    def _promote_due(self, key: str) -> bool:
+        """Dec 2026: each promote writes a second JPEG (classification_frames) and a DB update. On the
+        remote workers those writes cross the ~200 Mbit/s VM link and queued ~50 min behind in a shift,
+        so after the first promote a camera is promoted again only every PROMOTE_MIN_INTERVAL_S."""
+        gap = float(getattr(self.s, "promote_min_interval_s", 0) or 0)
+        if gap <= 0:
+            return True
+        now = time.monotonic()
+        with self._last_promote_lock:
+            if now - self._last_promote.get(key, -1e18) < gap:
+                return False
+            self._last_promote[key] = now
+            return True
+
     def _promote(self, rs: RunState, camera_row_id: int, cam: Camera, jpeg: bytes) -> None:
         rel = promote.frame_name(rs.w.exam_id, rs.w.exam_date, rs.w.shift_id, cam.key)
         if not save_frame(self.s.classification_frames_root, rel, jpeg):
@@ -385,7 +402,7 @@ class Service:
                 if save_frame(self.s.frames_root, rel, res.jpeg):
                     frame_path = rel
             if (res.result == UP and res.jpeg and self.s.promote_to_cameras and cam.link_type == "RTSP"
-                    and m.camera_row_id):
+                    and m.camera_row_id and self._promote_due(f"{rs.run_id}|{cam.key}")):
                 self._promote(rs, m.camera_row_id, cam, res.jpeg)
             self.writer.submit("check", {
                 "check_uuid": str(uuid.uuid4()), "run_id": rs.run_id, "exam_id": rs.w.exam_id,

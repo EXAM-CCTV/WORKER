@@ -328,28 +328,65 @@ def _to_hm(value):
     return f"{int(match.group(1)):02d}:{match.group(2)}"
 
 
-@lru_cache(maxsize=2048)
+_SHIFT_WINDOW_CACHE: dict = {}
+_SHIFT_WINDOW_TTL_S = 300
+_SHIFT_PRE_WINDOW_MAX_MIN = 6 * 60   # never reach further back than this before the shift start
+
+
 def _resolve_shift_window(shift_id):
-    """Return (start_hm, end_hm) as 'HH:MM' for an exam_shifts row, or (None,None).
+    """Return (start_hm, end_hm) as 'HH:MM' for a shift, or (None,None).
 
     Detections are filtered by shift via this TIME WINDOW rather than a stored
     shift tag — every detection has a timestamp, but historical rows often lack a
-    reliable shift_id (NULL / per-execution value), so time is the robust key."""
+    reliable shift_id (NULL / per-execution value), so time is the robust key.
+
+    4 Dec 2026: the window is widened to the shift's own scheduled detection jobs
+    (pre-shift crowd entry/exit, monitor tamper, intruder... run before the exam
+    starts), so a shift filter shows everything detected for that shift. Scene
+    classification is ignored (it makes no detections). Capped at 6 h before."""
     if not shift_id:
         return (None, None)
+    key = int(shift_id)
+    hit = _SHIFT_WINDOW_CACHE.get(key)
+    if hit and time.time() - hit[0] < _SHIFT_WINDOW_TTL_S:
+        return hit[1]
     conn = None
     try:
         conn = _get_connection()
         with conn.cursor() as cur:
             cur.execute(
                 "SELECT start_time, end_time FROM exam_shifts WHERE id = %s LIMIT 1",
-                (int(shift_id),),
+                (key,),
             )
             row = cur.fetchone()
+            jobs = None
+            if row:
+                cur.execute(
+                    """SELECT MIN(a.custom_start_time) AS s, MAX(a.custom_end_time) AS e
+                         FROM shift_script_assignments a JOIN scripts sc ON sc.id = a.script_id
+                        WHERE a.shift_id = %s AND a.is_active = 1
+                          AND sc.script_id NOT IN ('vision', 'vision_classification')
+                          AND a.custom_start_time IS NOT NULL AND a.custom_end_time IS NOT NULL
+                          AND a.custom_start_time <= a.custom_end_time""",
+                    (key,),
+                )
+                jobs = cur.fetchone()
         if not row:
             return (None, None)
 
-        return (_to_hm(row.get("start_time")), _to_hm(row.get("end_time")))
+        sw_start, sw_end = _to_hm(row.get("start_time")), _to_hm(row.get("end_time"))
+        if jobs and sw_start and sw_end and sw_start <= sw_end:
+            j_start, j_end = _to_hm(jobs.get("s")), _to_hm(jobs.get("e"))
+            if j_start and j_start < sw_start:
+                sh, sm = map(int, sw_start.split(":"))
+                floor_min = max(sh * 60 + sm - _SHIFT_PRE_WINDOW_MAX_MIN, 0)
+                floor_hm = f"{floor_min // 60:02d}:{floor_min % 60:02d}"
+                sw_start = max(j_start, floor_hm)
+            if j_end and j_end > sw_end:
+                sw_end = j_end
+        out = (sw_start, sw_end)
+        _SHIFT_WINDOW_CACHE[key] = (time.time(), out)
+        return out
     except Exception as e:
         logger.error(f"Shift window lookup failed for shift_id={shift_id}: {e}")
         return (None, None)
@@ -467,7 +504,7 @@ _RTSP_SCRIPT_PREFIXES = {
     "tampering", "violation", "entry_exit", "server_room", "blind_spot",
     "zero_person", "detection", "crowd_zero", "crowd_five", "blindspot",
     "crowd_biometric", "strongroom", "qp_box", "improper_furniture",
-    "monitor_tamper", "crowd_five_invigilator",
+    "monitor_tamper", "crowd_five_invigilator", "tablet",
 }
 
 
@@ -648,6 +685,11 @@ def _iter_detection_files(type_key: str, folder: Path):
         if type_key == "invigilator" and "annotated" in {p.lower() for p in f.parts}:
             continue
 
+        # Tablet Monitoring keeps its desk registry (registered snapshots + json) in /registry; those are
+        # state, not alerts (Dec 2026) - show only the TABLET_MISSING alert images.
+        if type_key == "tablet" and "registry" in {p.lower() for p in f.parts}:
+            continue
+
         yield f
 
 
@@ -698,6 +740,9 @@ def _iter_recent_detection_files(type_key: str, folder: Path, since_ts: float):
                 for entry in it:
                     try:
                         if entry.is_dir(follow_symlinks=False):
+                            # Tablet desk registry is state, not alerts (see _iter_detection_files).
+                            if type_key == "tablet" and entry.name.lower() == "registry":
+                                continue
                             stack.append(entry.path)
                             continue
                         if not dir_recent:
@@ -995,6 +1040,65 @@ _RTSP_RESULTS_DIR_RESOLVED = str(RTSP_RESULTS_DIR.resolve())
 _CLIENT_SELECTED_DIR_RESOLVED = str(CLIENT_SELECTED_DIR.resolve())
 
 
+
+# ── Worker-local alert images (Dec 2026) ─────────────────────
+# Workers in LOCAL images mode save alert / classification images on their own disk
+# (RESULTS_HOST_DIR in the worker .env) instead of over NFS; a cron job on each worker
+# (ops/worker_image_sync.sh) copies them here every minute. Until that copy lands, an image asked for is fetched from the worker
+# named by the _gpuN in its file name, written in place and served.
+# LOCAL_IMAGES_FALLBACK=0 turns this off (rollback); the map comes from LOCAL_IMAGES_WORKERS,
+# e.g. "1=192.168.19.42:8000,3=192.168.19.32:8002" (gpu id = worker index). gpu0 (main) is never fetched.
+LOCAL_IMAGES_FALLBACK = os.getenv("LOCAL_IMAGES_FALLBACK", "0").strip() == "1"
+_LOCAL_IMAGES_WORKERS = {}
+for _pair in os.getenv("LOCAL_IMAGES_WORKERS", "").split(","):
+    if "=" in _pair:
+        _k, _v = _pair.split("=", 1)
+        if _k.strip() and _v.strip():
+            _LOCAL_IMAGES_WORKERS[_k.strip()] = _v.strip()
+_GPU_TAG_RE = re.compile(r"_gpu(\d+)(?:[_.]|$)")
+_fetch_miss = {}            # abs path -> monotonic time of the last failed fetch
+_FETCH_MISS_TTL = 30.0
+
+
+def _fetch_from_worker(abs_path: str) -> bool:
+    """Copy one image from the worker that saved it (its own /serve-rtsp-detection-images route,
+    which serves the worker's local results dir). True when the file is now on main."""
+    if not LOCAL_IMAGES_FALLBACK or not _LOCAL_IMAGES_WORKERS:
+        return False
+    root = _RTSP_RESULTS_DIR_RESOLVED
+    if not abs_path.startswith(root + "/"):
+        return False
+    m = _GPU_TAG_RE.search(os.path.basename(abs_path))
+    host = _LOCAL_IMAGES_WORKERS.get(m.group(1)) if m else None     # "ip:port"
+    if not host:
+        return False
+    now = time.monotonic()
+    if now - _fetch_miss.get(abs_path, -1e9) < _FETCH_MISS_TTL:
+        return False
+    rel = abs_path[len(root) + 1:]
+    tmp = f"{abs_path}.fetch-{os.getpid()}-{threading.get_ident()}"
+    try:
+        r = requests.get(f"http://{host}/serve-rtsp-detection-images/{quote(rel)}", timeout=(3, 10))
+        if r.status_code == 200 and r.content:
+            os.makedirs(os.path.dirname(abs_path), exist_ok=True)
+            with open(tmp, "wb") as f:
+                f.write(r.content)
+            os.replace(tmp, abs_path)
+            _fetch_miss.pop(abs_path, None)
+            return True
+    except Exception as e:
+        logger.debug(f"[local-images] fetch {rel} from {host} failed: {e}")
+    finally:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+    _fetch_miss[abs_path] = now
+    if len(_fetch_miss) > 50000:
+        _fetch_miss.clear()
+    return False
+
+
 @lru_cache(maxsize=65536)
 def _safe_resolve_cached(base_dir_resolved: str, relative: str) -> str:
     """Cached resolution + existence check for a (base_dir, relative) pair.
@@ -1008,7 +1112,7 @@ def _safe_resolve_cached(base_dir_resolved: str, relative: str) -> str:
     candidate = (base_dir / relative).resolve()
     if not str(candidate).startswith(base_dir_resolved):
         raise HTTPException(status_code=400, detail="Invalid path")
-    if not candidate.exists() or not candidate.is_file():
+    if (not candidate.exists() or not candidate.is_file()) and not _fetch_from_worker(str(candidate)):
         # Negative results are NOT cached — let the next attempt retry once
         # the file appears. The cache key is only stored on success.
         raise HTTPException(status_code=404, detail="Image not found")
@@ -1484,6 +1588,7 @@ DETECTION_FOLDERS = {
     "qp_box":           "qp_box_missing",
     "furniture":        "improper_furniture_detection",
     "monitor_tamper":   "monitor_tamper_detection",
+    "tablet":           "tablet_detection",
     "crowd_five_invigilator": "crowd_five_invigilator_detection",
     "vision":           "scene_classification",
 }
@@ -1506,6 +1611,7 @@ DETECTION_LABELS = {
     "qp_box":           "QP Box Detection",
     "furniture":        "Improper Furniture",
     "monitor_tamper":   "Monitor Tampering",
+    "tablet":           "Tablet Missing",
     "crowd_five_invigilator": "Crowd < 5 + Invigilator Static",
     "vision":           "Scene Classification",
 }
@@ -2309,7 +2415,7 @@ def _resolve_detection_source_path(source: str, type_key: str, relative_path: st
 
     if not str(abs_path).startswith(str((base_dir / folder_name).resolve())):
         raise HTTPException(status_code=400, detail="Invalid relative path")
-    if not abs_path.exists() or not abs_path.is_file():
+    if (not abs_path.exists() or not abs_path.is_file()) and not _fetch_from_worker(str(abs_path)):
         raise HTTPException(status_code=404, detail=f"Source file not found: {relative_path}")
 
     return abs_path

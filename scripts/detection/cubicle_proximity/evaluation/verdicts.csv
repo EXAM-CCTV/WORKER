@@ -1,0 +1,26 @@
+set,event_id,kind,people,seconds_into_video,duration_s,verdict,what_is_seen,image
+long_57_cameras,120302_1000040_ch15__600-900__00,staff_group,68 92,806.2,50.3,real,"two staff together at a cubicle, one standing and one seated with papers, ~50 s",long_57_cameras/120302_1000040_ch15__600-900__00.jpg
+long_57_cameras,130502_1000816_ch18__600-900__00,staff_at_cubicle,97 126,797.7,23.6,real,staff stands in the row right beside a seated candidate,long_57_cameras/130502_1000816_ch18__600-900__00.jpg
+long_57_cameras,150110_1000784_ch6__600-900__00,staff_at_cubicle,1 7,600.2,20.4,real,staff stands in the aisle beside a candidate,long_57_cameras/150110_1000784_ch6__600-900__00.jpg
+long_57_cameras,1605101_1000089_ch9__600-900__00,staff_at_cubicle,1 30,632.2,27.9,real,"staff bends over, then stands beside a candidate (person partly out of frame)",long_57_cameras/1605101_1000089_ch9__600-900__00.jpg
+long_57_cameras,1605101_1000089_ch9__600-900__01,staff_group,96 97,812.1,13.4,real,three staff huddled in the aisle,long_57_cameras/1605101_1000089_ch9__600-900__01.jpg
+long_57_cameras,320901_1000104_ch4__600-900__00,staff_group,216 217,881.2,14.3,real,two staff standing together in the side aisle,long_57_cameras/320901_1000104_ch4__600-900__00.jpg
+long_57_cameras,350822_1000827_ch11__600-900__00,staff_at_cubicle,146 117,710.5,20.2,real,staff stands beside a candidate; burnt-in clock spans ~2.5 min,long_57_cameras/350822_1000827_ch11__600-900__00.jpg
+long_57_cameras,351213_1000652_ch4__600-900__00,staff_at_cubicle,32 18,611.2,21.0,real,staff stands in the aisle beside a candidate,long_57_cameras/351213_1000652_ch4__600-900__00.jpg
+long_57_cameras,351601_1000576_ch3__600-900__00,staff_at_cubicle,45 15,721.4,41.2,real,staff stands behind the row next to a candidate,long_57_cameras/351601_1000576_ch3__600-900__00.jpg
+long_57_cameras,50724_1000254_ch25__600-900__00,staff_at_cubicle,104 12,758.1,35.0,real,staff stands in the aisle beside a candidate (this recording plays slow: ~11 s on the clock),long_57_cameras/50724_1000254_ch25__600-900__00.jpg
+long_57_cameras,60117_1000793_ch10__600-900__00,staff_at_cubicle,45 8,628.2,51.1,real,THE CLIENT-CONFIRMED VIOLATION: staff in vest at a candidate cubicle,long_57_cameras/60117_1000793_ch10__600-900__00.jpg
+long_57_cameras,60117_1000793_ch10__600-900__01,staff_at_cubicle,61 11,682.6,21.1,real,a second staff stops at a candidate cubicle,long_57_cameras/60117_1000793_ch10__600-900__01.jpg
+sicpo_31_cameras,1000030_0_20261125_133147_p02__738-1638__00,staff_group,777 783,1620.5,13.8,real,two staff standing together at the back,sicpo_31_cameras/1000030_0_20261125_133147_p02__738-1638__00.jpg
+sicpo_31_cameras,1000083_0_20261125_132925_p01__758-1658__00,staff_at_cubicle,134 47,1302.2,79.8,unclear,staff with lanyard SEATED beside a candidate at the computer for over a minute (helping?),sicpo_31_cameras/1000083_0_20261125_132925_p01__758-1658__00.jpg
+sicpo_31_cameras,1000083_0_20261125_132925_p01__758-1658__01,staff_group,194 196,1470.5,10.8,real,two staff with lanyards standing together,sicpo_31_cameras/1000083_0_20261125_132925_p01__758-1658__01.jpg
+sicpo_31_cameras,1000237_0_20261125_134529_p02__745-1645__00,staff_group,228 229,1479.8,32.0,real,two staff standing together in the back corner,sicpo_31_cameras/1000237_0_20261125_134529_p02__745-1645__00.jpg
+sicpo_31_cameras,1000626_7_20261125_133513_p02__411-1311__00,staff_group,291 377,722.0,12.2,real,two staff standing together by the wall,sicpo_31_cameras/1000626_7_20261125_133513_p02__411-1311__00.jpg
+sicpo_31_cameras,1000626_7_20261125_133513_p02__411-1311__01,staff_at_cubicle,523 577,877.2,24.2,borderline,"staff (yellow jacket, green armband) stands right beside a candidate ~20 s talking on the phone, then leaves",sicpo_31_cameras/1000626_7_20261125_133513_p02__411-1311__01.jpg
+sicpo_31_cameras,1000729_0_20261125_132900_p01__1410-2310__00,staff_group,355 364,1902.5,25.2,real,two staff standing together in the aisle,sicpo_31_cameras/1000729_0_20261125_132900_p01__1410-2310__00.jpg
+sicpo_31_cameras,1000842_1_20261125_140902_p03__22-922__00,staff_at_cubicle,88 127,309.8,108.8,real,person stands in a candidate cubicle for ~2 min,sicpo_31_cameras/1000842_1_20261125_140902_p03__22-922__00.jpg
+sicpo_31_cameras,1000842_1_20261125_140902_p03__22-922__01,staff_at_cubicle,386 358,829.5,49.8,real,staff with lanyard stands beside a seated candidate,sicpo_31_cameras/1000842_1_20261125_140902_p03__22-922__01.jpg
+sicpo_31_cameras,1000845_1_20261125_134004_p02__776-1676__00,staff_group,1 40,820.2,20.5,real,two staff standing together,sicpo_31_cameras/1000845_1_20261125_134004_p02__776-1676__00.jpg
+sicpo_31_cameras,1000845_1_20261125_134004_p02__776-1676__01,staff_group,318 319,1294.0,40.0,real,staff standing together in the aisle,sicpo_31_cameras/1000845_1_20261125_134004_p02__776-1676__01.jpg
+sicpo_31_cameras,1000845_1_20261125_134004_p02__776-1676__02,staff_at_cubicle,319 349,1354.8,97.5,real,staff in checked shirt stands beside a seated candidate ~1.5 min,sicpo_31_cameras/1000845_1_20261125_134004_p02__776-1676__02.jpg
+sicpo_31_cameras,1000845_1_20261125_134004_p02__776-1676__03,staff_group,319 390,1426.5,18.0,real,staff standing together in the aisle,sicpo_31_cameras/1000845_1_20261125_134004_p02__776-1676__03.jpg
