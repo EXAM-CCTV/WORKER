@@ -428,6 +428,9 @@ def extract_hls_streaming_url(initial_url, timeout=10):
     """
     Extract the actual HLS streaming URL from the initial TCS URL.
     """
+    # 4 Dec 2026: a link that already IS a stream (.m3u8) is not a portal page - use it as it is
+    if str(initial_url).split("?")[0].lower().endswith(".m3u8"):
+        return initial_url
     logger.info(f"Extracting HLS streaming URL from: {initial_url[:100]}...")
 
     try:

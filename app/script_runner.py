@@ -245,6 +245,12 @@ class ScriptRunner:
         env["CAMERA_NAME"] = str(meta.get("camera_name") or execution.get("camera_name") or "")
         env["CAMERA_CLASSIFICATION"] = str(meta.get("classification") or execution.get("classification") or "")
 
+        # End of the assignment's window (naive IST ISO, as the backend sends it). The tablet detection runs its
+        # end-of-exam check just before it (tablet_det.check_time).
+        end_at_env = execution.get("end_at") or meta.get("end_at")
+        if end_at_env:
+            env["END_AT"] = str(end_at_env)
+
         # Shift session (poller): the running pipeline reads its analytics/windows from this file.
         if execution.get("_session_file"):
             env["SESSION_FILE"] = execution["_session_file"]
@@ -487,6 +493,10 @@ class ScriptRunner:
         "furniture",
         "monitor_tamper",
         "crowd_five_invigilator",
+        # Dec 2026 (Tablet-Integration): phone for tablet exams, the cubicle proximity system and the exam-tablet audit
+        "phone_tablet",
+        "proximity_cubicle",
+        "tablet",
     }
 
     # Script codes that are classification/vision passes (one-shot per worker

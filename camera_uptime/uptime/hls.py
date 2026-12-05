@@ -95,6 +95,9 @@ class HlsClient:
         def ms() -> int:
             return int((time.monotonic() - t0) * 1000)
 
+        # 4 Dec 2026: a link that already IS a stream (.m3u8) is not a portal page - the ffmpeg stage checks it
+        if str(portal_url).split("?")[0].lower().endswith(".m3u8"):
+            return Resolve(True, m3u8=portal_url, ms=ms())
         if not self.bucket.take(1, stop):
             return Resolve(False, detail="stopped", ms=ms())
         try:

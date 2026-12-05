@@ -11,6 +11,9 @@ There is no fallback between models: an analytic whose model isn't loaded doesn'
   person_monitor_rfdetr   0 person, 1 monitor   monitor_tamper (UNIFIED_MONITOR_MODEL=rfdetr, default;
                                                 monitor_alerts_deploy_v2/rfdetr_model/checkpoint_best_total.pth)
   mobile                  0 mobile              phone
+  proximity_cubicle       yolo11m + pose + depth + CLIP role head   proximity_cubicle (and proximity with
+                                                PROXIMITY_ENGINE=cubicle)
+  tablet                  OWLv2 tablet detector + yolo11m persons   tablet
 
 Exam-safety rules every wrapper follows:
   * The unified worker loads the models its run needs before the first frame
@@ -145,6 +148,55 @@ class ProximityTemporalBackend(_Backend):
         return [model.infer(f) for f in frames]
 
 
+class CubicleProximityBackend(_Backend):
+    """The cubicle proximity system's models (cubicle_proximity/perception.PerceptionModels: yolo11m +
+    yolo11m-pose + Depth-Anything-V2) and its staff/candidate classifier (CLIP ViT-L/14 + role_head.npz), for
+    the proximity analytic with PROXIMITY_ENGINE=cubicle. predict() returns one stateless FrameInference per
+    frame, computed on the frame as the package sizes it (perception.resize_frame); each camera's tracking and
+    rules run in proximity_cubicle_det. Loaded as one object with .models and .rc, shared by every camera."""
+
+    def __init__(self, name, path):
+        super().__init__(name, path)
+        self.pose_path = os.path.join(os.path.dirname(path), "yolo11m-pose.pt")
+
+    def _load(self):
+        if not os.path.exists(self.pose_path):
+            raise FileNotFoundError(self.pose_path)
+        import types
+        import proximity_cubicle_det  # noqa: F401  (puts the package on sys.path)
+        from perception import PerceptionModels
+        from role_classifier import RoleClassifier
+        return types.SimpleNamespace(models=PerceptionModels(det_weights=self.path, pose_weights=self.pose_path),
+                                     rc=RoleClassifier())
+
+    def _predict(self, model, frames):
+        from perception import resize_frame
+        return model.models.infer([resize_frame(f) for f in frames])
+
+
+class TabletBackend(_Backend):
+    """The tablet detection's models (Tablet-Integration, Dec 2026): the tablet detector of
+    tablet_detection/tablet_monitor.TabletDetector (OWLv2 + exemplar bank + the two scorers, exactly as tablet_audit.py
+    runs it) and YOLO11m for the people at the desks (conf 0.3, 640 px, as tablet_audit.RecSource). predict() returns
+    one dict(dets=[...], persons=[[x1, y1, x2, y2], ...]) per frame; each camera's registration / check runs in
+    tablet_det. OWLv2 comes from the local Hugging Face cache (google/owlv2-base-patch16-ensemble)."""
+
+    def _load(self):
+        import types
+        import tablet_det  # noqa: F401  (puts tablet_detection/ on sys.path)
+        from tablet_monitor import TabletDetector
+        from ultralytics import YOLO
+        dev = "cuda" if torch.cuda.is_available() else "cpu"
+        m = os.path.join(BASE_DIR, "tablet_detection", "models")
+        det = TabletDetector(bank=os.path.join(m, "exemplar_bank_v3.npz"), scorer=os.path.join(m, "scorer_v1.pkl"),
+                             scorer2=os.path.join(m, "scorer_emb_v1.pkl"), device=dev)
+        return types.SimpleNamespace(det=det, persons=YOLO(self.path), half=dev == "cuda")
+
+    def _predict(self, model, frames):
+        people = model.persons.predict(frames, imgsz=640, conf=0.3, classes=[0], verbose=False, half=model.half)
+        return [dict(dets=model.det(f), persons=r.boxes.xyxy.cpu().numpy().tolist()) for f, r in zip(frames, people)]
+
+
 class RFDetrBackend(_Backend):
     """RF-DETR Medium. Returns supervision.Detections (xyxy, confidence, class_id).
     On CUDA it is traced in FP16 for a fixed batch size, so smaller batches are
@@ -203,6 +255,10 @@ BACKENDS = {
     "proximity_people": ProximityPeopleBackend("proximity_people", os.path.join(MODELS_DIR, "yolo11m.pt")),
     # 21 Oct 2026: the temporal proximity system (PROXIMITY_ENGINE=temporal, the default).
     "proximity_temporal": ProximityTemporalBackend("proximity_temporal", os.path.join(MODELS_DIR, "yolo11m.pt")),
+    # 27 Nov 2026: the cubicle proximity system (PROXIMITY_ENGINE=cubicle, opt-in).
+    "proximity_cubicle": CubicleProximityBackend("proximity_cubicle", os.path.join(MODELS_DIR, "yolo11m.pt")),
+    # Dec 2026: the tablet detection (script `tablet`): OWLv2 tablet detector + YOLO11m persons.
+    "tablet": TabletBackend("tablet", os.path.join(MODELS_DIR, "yolo11m.pt")),
     "posture_rfdetr": RFDetrBackend("posture_rfdetr", os.path.join(MODELS_DIR, "posture_rfdetr.pth"),
                                     conf=0.25, num_classes=3),
     "mobile_rfdetr": RFDetrBackend("mobile_rfdetr", os.path.join(MODELS_DIR, "mobile_rfdetr.pth"),

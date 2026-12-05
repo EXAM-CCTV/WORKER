@@ -43,6 +43,7 @@ import time
 import uuid
 import importlib
 import queue as queue_module
+from concurrent.futures import ThreadPoolExecutor
 import logging
 import threading
 
@@ -78,8 +79,11 @@ CONF_THRESHOLD = 0.45          # base detector confidence; per-rule filters tigh
 # per-camera tracking, roles by mobility, self-calibration, sustained closeness over the camera's samples);
 # "new" = the Proximity_New_Script logic (proximity_new_det.py: own yolo11m + pose models, closeness rules,
 # pair confirmed over two samples); "old" = close_proximity.py on the shared person model.
+# 27 Nov 2026: "cubicle" = the cubicle system (proximity_cubicle_det.py / cubicle_proximity/: seat map, staff
+# classifier, the client's three timed rules). Opt-in: it needs a continuous ~5 fps feed per camera, which
+# master_pipeline gives proximity cameras (dedicated cubicle detector processes) only with this engine.
 PROXIMITY_ENGINE = os.environ.get("PROXIMITY_ENGINE", "temporal").strip().lower()
-if PROXIMITY_ENGINE not in ("temporal", "new", "old"):
+if PROXIMITY_ENGINE not in ("temporal", "new", "old", "cubicle"):
     PROXIMITY_ENGINE = "temporal"
 
 PERSON_ANALYTICS = {
@@ -116,10 +120,16 @@ def model_for(script):
     """The one model whose boxes this analytic reads. There is no fallback: if that
     model isn't loaded, the analytic doesn't run (and says so in the log) rather than
     quietly reading a different model's boxes."""
-    if script == "phone":
+    if script in ("phone", "phone_tablet"):          # phone_tablet: the same phone model, plus the tablet logic
         return "mobile_rfdetr" if PHONE_MODEL == "rfdetr" else "mobile"
+    if script == "proximity_cubicle":                 # chosen per exam (script code), whatever PROXIMITY_ENGINE says
+        return "proximity_cubicle"
+    if script == "tablet":
+        return "tablet"
     if script == "monitor_tamper":
         return "person_monitor_rfdetr" if MONITOR_MODEL == "rfdetr" else "person_monitor_yolo26m"
+    if script == "proximity" and PROXIMITY_ENGINE == "cubicle":
+        return "proximity_cubicle"
     if script == "proximity" and PROXIMITY_ENGINE == "temporal":
         return "proximity_temporal"
     if script == "proximity" and PROXIMITY_ENGINE == "new":
@@ -167,6 +177,9 @@ _COOLDOWN_DEFAULTS = {
     "entry_exit": 120,
     "server":     60,
     "phone":      90,
+    "phone_tablet": 90,
+    "proximity_cubicle": 120,
+    "tablet":     0,      # one alert per missing desk tablet, at the check
     "strongroom": 180,
     "qp_box":     240,
     "blind_spot": 180,
@@ -389,6 +402,9 @@ ANALYTIC_SPEC = {
     "entry_exit":     ("Entry_exit_det",      "detect_entry_exit_batch",      "entry_exit_detection"),
     "server":         ("Server_room_det",     "detect_persons_batch",         "server_room_detection"),
     "phone":          ("phone_det_complete",  "detect_phone_batch",           "phone_detection"),
+    # Dec 2026: phone for tablet exams (phone_tablet_det.py = phone_det_complete + tablet seat logic); saved and
+    # reported as a phone detection (REPORT_AS), so `phone` and `phone_tablet` look the same on every page.
+    "phone_tablet":   ("phone_tablet_det",    "detect_phone_batch",           "phone_detection"),
     "qp_box":         ("qp_box_det",          "detect_qp_box_batch",          "qp_box_missing"),
     "strongroom":     ("StrongRoom_det",      "detect_strongroom_batch",      "strongroom_detection"),
     "invigilator":    ("invigilator_tracking","detect_invigilator_batch",     "invigilator_detection"),
@@ -427,7 +443,11 @@ class _UltralyticsLike:
 
 
 # Class names of the RF-DETR models whose consumers look classes up by name (phone).
-_RFDETR_NAMES = {"phone": {0: "mobile"}}
+_RFDETR_NAMES = {"phone": {0: "mobile"}, "phone_tablet": {0: "mobile"}}
+
+# Script codes that are a VARIANT of an existing detection: their alerts are saved and reported under the existing
+# name (filename prefix; the folder comes from the spec), so the dashboards, client pages and SMS need no change.
+REPORT_AS = {"phone_tablet": "phone", "proximity_cubicle": "proximity"}
 
 
 def _as_ultralytics_result(result, names=None):
@@ -471,7 +491,7 @@ def _make_evaluator(module_name, fn_name, folder, script_code):
             violation_count, violation_chain = next_violation(
                 camera_key, out[3], item.get("exam_id", "0"), item.get("shift_id", "0"))
         _save_and_report(
-            annotated, folder=folder, script_name=script_code,
+            annotated, folder=folder, script_name=REPORT_AS.get(script_code, script_code),
             device_id=item["device_id"], camera_no=item["camera_no"],
             exam_id=item.get("exam_id", "0"), shift_id=item.get("shift_id", "0"),
             source_type=item.get("source_type", "RTSP"),
@@ -503,7 +523,8 @@ def _make_stateful_evaluator(module_name, folder, script_code):
         # e.g. proximity's violation_count / violation_chain
         for alert in alerts:
             extra = alert[2] if len(alert) > 2 else {}
-            _save_and_report(alert[0], folder=folder, script_name=script_code, **state["report_to"], **extra)
+            _save_and_report(alert[0], folder=folder, script_name=REPORT_AS.get(script_code, script_code),
+                             **state["report_to"], **extra)
 
     def _eval(result, item, state):
         state["posture"] = item.get("posture")      # RF-DETR posture boxes of this frame, None = not run
@@ -528,12 +549,17 @@ def _make_stateful_evaluator(module_name, folder, script_code):
 # script_code -> (module, report_folder); see _make_stateful_evaluator.
 STATEFUL_SPEC = {
     "monitor_tamper": ("monitor_tamper_det", "monitor_tamper_detection"),
+    # Dec 2026 (Tablet-Integration): the cubicle proximity system as its own script code, so an exam chooses it
+    # (proximity_cubicle) or the default proximity engine (proximity) in its assignment; alerts report as proximity.
+    "proximity_cubicle": ("proximity_cubicle_det", "proximity_detection"),
+    # The exam-tablet audit: register the desk tablets at the start, TABLET_MISSING at the check (tablet_det.py).
+    "tablet": ("tablet_det", "tablet_detection"),
 }
 if PROXIMITY_ENGINE != "old":
     ANALYTIC_SPEC.pop("proximity", None)
     PERSON_ANALYTICS.discard("proximity")      # it has its own model, not the shared person result
-    STATEFUL_SPEC["proximity"] = (("proximity_temporal_det" if PROXIMITY_ENGINE == "temporal" else "proximity_new_det"),
-                                  "proximity_detection")
+    STATEFUL_SPEC["proximity"] = ({"temporal": "proximity_temporal_det", "new": "proximity_new_det",
+                                   "cubicle": "proximity_cubicle_det"}[PROXIMITY_ENGINE], "proximity_detection")
 
 # Registry: script_code -> evaluator (all analytics, driven by the shared inference).
 EVALUATORS = {
@@ -572,7 +598,8 @@ POSTURE_MODEL = "posture_rfdetr"
 POSTURE_GATE = os.environ.get("INVIGILATOR_POSTURE_GATE", "1").strip() not in ("0", "false", "no", "")
 # 15 Oct 2026: the new proximity (PROXIMITY_ENGINE=new / temporal) also gets the posture boxes and does not report
 # a pair in which someone is standing: standing people behind desks pass the script's own ankle check.
-PROXIMITY_POSTURE = (PROXIMITY_ENGINE != "old"
+# The cubicle engine reads posture from its own seat map, so it does not use the posture model.
+PROXIMITY_POSTURE = (PROXIMITY_ENGINE not in ("old", "cubicle")
                      and os.environ.get("PROXIMITY_POSTURE", "1").strip() not in ("0", "false", "no", ""))
 
 
@@ -595,7 +622,29 @@ def _posture_boxes(result):
         return None
 
 
-def _plan_batch(batch):
+# Stateful analytics that pick their own frames: before the model pass, module.wants(camera key, t) says whether
+# this camera needs the model now (tablet: every 5 s while registering / checking, every 2 min in between).
+_WANTS_MODULE = {"tablet": "tablet_det"}
+_wants_fns = {}
+
+
+def _wants(script, pkt):
+    mod = _WANTS_MODULE.get(script)
+    if mod is None:
+        return True
+    fn = _wants_fns.get(script)
+    if fn is None:
+        try:
+            fn = _wants_fns[script] = importlib.import_module(mod).wants
+        except Exception as e:
+            logger.error(f"[Unified] {mod}.wants unavailable ({e}); {script} runs on every frame")
+            fn = _wants_fns[script] = (lambda key, t: True)
+    dev = pkt.get("device_id", "unknown")
+    cam = pkt.get("camera_no") or pkt.get("ch_no") or "1"
+    return fn(f"{dev}_{cam}" if dev else str(cam), pkt.get("captured_at") or time.time())
+
+
+def _plan_batch(batch, served=None):
     """Map each (frame, analytic) to its model. Analytics whose model isn't loaded are
     skipped for this batch. Returns ({model: [frame idx]}, {(idx, script): model})."""
     need, assign, skipped = {}, {}, {}
@@ -603,15 +652,22 @@ def _plan_batch(batch):
         for script in pkt.get("enabled_scripts", []):
             if script not in EVALUATORS:
                 continue  # not yet converted to the unified path
+            if served is not None and script not in served:
+                continue  # another detector process runs it (e.g. cubicle proximity)
+            if not _wants(script, pkt):
+                continue  # the analytic does not need this frame (no model pass, no evaluation)
             model = model_for(script)
             if not BACKENDS[model].ready():
                 skipped.setdefault(model, set()).add(script)
                 continue
             assign[(idx, script)] = model
             need.setdefault(model, set()).add(idx)
-            if BACKENDS[POSTURE_MODEL].ready() and (
-                    (POSTURE_GATE and script in POSTURE_SCRIPTS) or (script == "proximity" and PROXIMITY_POSTURE)
-                    or (script == "crowd" and CROWD_LAB_POSTURE and _is_lab(pkt.get("classification")))):
+            # Check whether the analytic uses posture BEFORE ready(): ready() starts loading the model, and a
+            # process none of whose analytics use it (cubicle proximity) must not load it (27 Nov: two cubicle
+            # processes each loaded RF-DETR posture for nothing and ran a 22 GB L4 out of memory).
+            if ((POSTURE_GATE and script in POSTURE_SCRIPTS) or (script == "proximity" and PROXIMITY_POSTURE)
+                    or (script == "crowd" and CROWD_LAB_POSTURE and _is_lab(pkt.get("classification")))) \
+                    and BACKENDS[POSTURE_MODEL].ready():
                 need.setdefault(POSTURE_MODEL, set()).add(idx)
     for model, scripts in skipped.items():
         _log_skipped(model, scripts)
@@ -646,7 +702,7 @@ def _person_view(result):
     return result[result.boxes.conf >= CONF_THRESHOLD]
 
 
-def unified_worker(frame_queue, scripts=None, session=None):
+def unified_worker(frame_queue, scripts=None, session=None, only=None):
     """
     RTSP worker entry (drop-in replacement for the N per-script workers).
 
@@ -657,14 +713,14 @@ def unified_worker(frame_queue, scripts=None, session=None):
     `scripts` = every analytic in this run. Only the models those analytics read are
     loaded, before the first frame (None = load each model the first time a frame needs it).
 
+    `only` (list): run just these analytics on the frames (other enabled_scripts are another process's).
+
     `session` (shift-session mode, master_pipeline.run_rtsp_session): this process's name and
     the shared arrays the camera producers read. After each analytic's verdict the worker asks
     for the confirming frame soon (first hit: "confirm") or tells the producer to skip that
     camera until the cooldown ends (alert saved: "hold"); it also publishes a load factor that
     stretches the producers' intervals while its queue is backed up, and drops stale frames.
     """
-    from concurrent.futures import ThreadPoolExecutor
-
     sess = session or {}
     tag = f"[Unified {sess['name']}]" if sess.get("name") else "[Unified]"
     fb_idx = sess.get("idx") or {}
@@ -674,6 +730,10 @@ def unified_worker(frame_queue, scripts=None, session=None):
     stale = 0
     last_load = time.time()
     logger.info(f"🟢 {tag} worker started (person model: {PERSON_MODEL}, monitor model: {MONITOR_MODEL})")
+    # `only`: the analytics this process runs; a frame's other enabled_scripts belong to another detector
+    # process (with PROXIMITY_ENGINE=cubicle one camera's frame goes to the main worker AND a cubicle
+    # proximity process). None = every analytic in the frame (as before).
+    served = set(only) if only else None
     by_model = {}
     for s in scripts or []:
         if s in EVALUATORS:
@@ -780,7 +840,7 @@ def unified_worker(frame_queue, scripts=None, session=None):
 
         # ---- each needed model runs once, in parallel, over only its frames ----
         frames = [p["frame"] for p in batch]
-        need, assign = _plan_batch(batch)
+        need, assign = _plan_batch(batch, served)
         # A model whose pass errored gives its analytics no result for this batch (logged
         # in _run_passes); they are skipped below, never re-run on another model.
         out, _failed = _run_passes(need, frames, pool, stats)
@@ -816,6 +876,8 @@ def unified_worker(frame_queue, scripts=None, session=None):
             _pr = out.get((POSTURE_MODEL, idx))
             item["posture"] = _posture_boxes(_pr) if _pr is not None else None
             for script in pkt.get("enabled_scripts", []):
+                if served is not None and script not in served:
+                    continue
                 model = assign.get((idx, script))
                 result = out.get((model, idx)) if model else None
                 if result is None:

@@ -226,7 +226,44 @@ GST_PIPELINE_TEMPLATE = os.environ.get(
 # monitor being carried and counts empty frames over seconds, which a 2-frame visit every
 # minute or two can never satisfy. Their cameras get a stream held open for the whole run
 # (SAMPLE_FPS frames/s); every other camera stays on round-robin.
-CONTINUOUS_SCRIPTS = {s.strip() for s in os.environ.get("CONTINUOUS_SCRIPTS", "monitor_tamper").split(",") if s.strip()}
+# Dec 2026: tablet too - it registers the desk tablets from a frame every 5 s at the start of the exam and checks them
+# over a 1-min burst at the end (tablet_det.wants() picks the frames; the rest are not run through the model).
+CONTINUOUS_SCRIPTS = {s.strip() for s in os.environ.get("CONTINUOUS_SCRIPTS", "monitor_tamper,tablet").split(",") if s.strip()}
+
+# 27 Nov 2026: PROXIMITY_ENGINE=cubicle (unified_detector -> proximity_cubicle_det.py, cubicle_proximity/). Its
+# rules are timed (an invigilator still at a desk for 20 s, ...), so every proximity camera gets a CONTINUOUS
+# feed of CUBICLE_FPS frames/s (tuned at 5; 4-6 is fine) into dedicated detector processes running only
+# proximity (CUBICLE_PROCS of them, cameras split between them, a camera always in the same one); the
+# camera's other analytics keep their usual capture pace and detector. Off (the default): nothing changes.
+PROXIMITY_CUBICLE  = os.environ.get("PROXIMITY_ENGINE", "temporal").strip().lower() == "cubicle"
+# Dec 2026 (Tablet-Integration): the cubicle system is also its own script code, `proximity_cubicle`, chosen per exam
+# in the assignment (the `proximity` code keeps the default engine). Every analytic code in CUBICLE_CODES runs in the
+# cubicle detector processes on the continuous feed below; PROXIMITY_ENGINE=cubicle still adds `proximity` to it.
+CUBICLE_CODES      = {"proximity_cubicle"} | ({"proximity"} if PROXIMITY_CUBICLE else set())
+CUBICLE_FPS        = max(float(os.environ.get("CUBICLE_FPS", "5")), 0.5)
+CUBICLE_PROCS      = max(int(os.environ.get("CUBICLE_PROCS", "2")), 1)
+CUBICLE_QUEUE_SIZE = int(os.environ.get("CUBICLE_QUEUE_SIZE", "64"))
+# 1 Dec 2026: ADAPTIVE feed rate. 30 cameras x 5 fps = 150 frames/s, the GPU does ~10-20: the queue sat full,
+# producers raced for its slots and each camera got 0.15-0.5 frames/s, unevenly (45-150 frames per camera in
+# 5 min) and in bursts. Now each producer paces itself on the queue's fill (AIMD, like TCP: back off while
+# the queue is over half full, creep back up while it is nearly empty), so the cameras of a process share the
+# GPU EVENLY at the highest rate it sustains (<= CUBICLE_FPS, >= CUBICLE_MIN_FPS), with evenly spaced frames.
+# CUBICLE_ADAPTIVE=0: the old fixed CUBICLE_FPS (drop when full).
+CUBICLE_ADAPTIVE   = os.environ.get("CUBICLE_ADAPTIVE", "1").strip() != "0"
+CUBICLE_MIN_FPS    = max(float(os.environ.get("CUBICLE_MIN_FPS", "0.2")), 0.05)
+CUBICLE_START_FPS  = float(os.environ.get("CUBICLE_START_FPS", "1.0"))
+# At most this many cameras get cubicle proximity in one run (0 = no cap): each costs a continuous 5 fps of
+# detector + pose + depth, ~2 cameras per L4. The first N in camera order; the rest are logged and skipped.
+CUBICLE_MAX_CAMERAS = int(os.environ.get("CUBICLE_MAX_CAMERAS", "0") or 0)
+# Or pin the cameras: comma list of "<device>_<camera no>" (RTSP) / channel codes (HLS). Empty = any.
+CUBICLE_CAMERAS = {c.strip() for c in os.environ.get("CUBICLE_CAMERAS", "").split(",") if c.strip()}
+
+# Dec 2026 (Tablet-Integration): the tablet detection (tablet_det.py). Shift sessions give it its own detector process
+# group (OWLv2 + YOLO11m loaded once there); a camera is offered a frame every TABLET_STEP_S (1 s: the track mode
+# follows every desk tablet continuously) and tablet_det.wants() keeps the ones it needs. Elsewhere it runs in the
+# main unified worker on the continuous feed (CONTINUOUS_SCRIPTS).
+TABLET_STEP_S = float(os.environ.get("TABLET_STEP_S", "1"))
+TABLET_PROCS  = max(int(os.environ.get("TABLET_PROCS", "1")), 1)
 
 # ── Shift session (branch new_architectured_stream, docs/SHARED_STREAM_SESSION_PLAN.md) ──
 # SHIFT_SESSION=1: one run per (exam, shift, day) holds ONE kept-open stream per camera for the
@@ -1108,7 +1145,7 @@ def read_frame_from_capture(cap, label):
 # ============================================================
 # RTSP PRODUCER — FIXED: No HLS fallback, OpenCV capture, proper token handling
 # ============================================================
-def rtsp_producer(cam_configs, queues, pre_fetched_token=None, enabled_scripts=None):
+def rtsp_producer(cam_configs, queues, pre_fetched_token=None, enabled_scripts=None, fast_queues=None):
     """
     Reads frames from a DSS/RTSP camera and puts packets into worker queues.
     
@@ -1119,6 +1156,9 @@ def rtsp_producer(cam_configs, queues, pre_fetched_token=None, enabled_scripts=N
     - Validates frames before queuing
     - 5 FPS instead of 25 FPS to prevent GPU queue overflow
     - Refreshes stream info on each reconnection attempt
+
+    fast_queues (PROXIMITY_ENGINE=cubicle): queues that get EVERY frame at CUBICLE_FPS (the camera's cubicle
+    proximity process); `queues` keep the usual SAMPLE_FPS pace. Implies a continuous stream.
     """
     if isinstance(cam_configs, dict):
         cam_configs = [cam_configs]
@@ -1143,9 +1183,15 @@ def rtsp_producer(cam_configs, queues, pre_fetched_token=None, enabled_scripts=N
     MAX_CONSECUTIVE_FAILURES = 3
     # Continuous analytics (CONTINUOUS_SCRIPTS): keep reconnecting for the whole run instead
     # of dropping the camera after 3 failures, and keep the stream drained (see below).
-    continuous = bool(set(enabled_scripts or ()) & CONTINUOUS_SCRIPTS)
+    fast_queues = list(fast_queues or ())
+    continuous = bool(set(enabled_scripts or ()) & CONTINUOUS_SCRIPTS) or bool(fast_queues)
     if continuous:
         MAX_CONSECUTIVE_FAILURES = 10 ** 9
+    # continuous mode retrieves a frame this often; `queues` still get one only every _FRAME_INTERVAL
+    retrieve_every = min(_FRAME_INTERVAL, 1.0 / CUBICLE_FPS) if fast_queues else _FRAME_INTERVAL
+    next_retrieve = 0.0               # fast_queues: due time of the next frame on the CUBICLE_FPS timetable
+    pacers = [_CubiclePacer(q) for q in fast_queues]   # adaptive cubicle feed rate (CUBICLE_ADAPTIVE)
+    cub_due = 0.0                     # due time of the next cubicle frame on the pacer's timetable
 
     while not STOP and consecutive_failures < MAX_CONSECUTIVE_FAILURES:
         stream_urls = []
@@ -1237,7 +1283,7 @@ def rtsp_producer(cam_configs, queues, pre_fetched_token=None, enabled_scripts=N
             last_good_frame_time = time.time()
             STREAM_DEAD_THRESHOLD = 15  # seconds without any good frame
 
-            last_push = 0.0
+            last_push = last_retrieve = 0.0
             while not STOP:
                 if continuous:
                     # grab() every frame so we always sample the LIVE picture: reading one
@@ -1245,13 +1291,19 @@ def rtsp_producer(cam_configs, queues, pre_fetched_token=None, enabled_scripts=N
                     # falls behind real time. retrieve() only the frames we hand on.
                     if not cap.grab():
                         frame, is_valid = None, False
-                    elif time.time() - last_push < _FRAME_INTERVAL:
+                    elif (time.time() < next_retrieve) if fast_queues else (time.time() - last_retrieve < retrieve_every):
                         continue
                     else:
                         ok, frame = cap.retrieve()
                         is_valid = bool(ok) and frame is not None and frame.size > 0 and frame.ndim == 3
                         if is_valid:
-                            last_push = time.time()
+                            last_retrieve = time.time()
+                            if fast_queues:
+                                # retrieve on the faster of the two timetables: the camera's other analytics
+                                # (`queues`, every _FRAME_INTERVAL) and its cubicle feed (pacer, adaptive)
+                                cub_step = min(p.step() for p in pacers)
+                                retrieve_every = min(_FRAME_INTERVAL, cub_step) if queues else cub_step
+                                next_retrieve = _next_slot(next_retrieve, last_retrieve, retrieve_every)
                 else:
                     frame, is_valid = read_frame_from_capture(cap, label)
 
@@ -1299,12 +1351,18 @@ def rtsp_producer(cam_configs, queues, pre_fetched_token=None, enabled_scripts=N
                     # Legacy path: per-script queues, tuple packet.
                     packet = (frame_snapshot, device_id, camera_no, camera_id_pk, exam_id)
 
-                for q in queues:
-                    try:
-                        q.put(packet, timeout=0.1)
-                    except queue_module.Full:
-                        # FIXED: Queue full is expected if GPU is behind; drop frame gracefully
-                        pass
+                if pacers and time.time() >= cub_due - 0.5 * min(pc.step() for pc in pacers):
+                    for pc in pacers:
+                        pc.put(packet)                # full: the frame is dropped (never lag) and the pacer slows
+                    cub_due = _next_slot(cub_due, time.time(), min(pc.step() for pc in pacers))
+                if not continuous or not fast_queues or time.time() - last_push >= _FRAME_INTERVAL:
+                    last_push = time.time()
+                    for q in queues:
+                        try:
+                            q.put(packet, timeout=0.1)
+                        except queue_module.Full:
+                            # FIXED: Queue full is expected if GPU is behind; drop frame gracefully
+                            pass
                 del frame_snapshot  # Free memory immediately after queuing
                 
                 # Sampling rate (Scaling Path A): SAMPLE_FPS, default 3 fps. Cooldowns are
@@ -1366,8 +1424,12 @@ def _session_group(script):
     """Which detector process an analytic's frames go to (one model per process kind)."""
     if script in SESSION_SIDE_SCRIPTS:
         return "side"
-    if script == "phone":
+    if script in CUBICLE_CODES:
+        return "cubicle"
+    if script in ("phone", "phone_tablet"):          # same phone model, same detector process
         return "phone"
+    if script == "tablet":
+        return "tablet"
     if script == "monitor_tamper":
         return "monitor"
     return "person"
@@ -1393,6 +1455,10 @@ def _session_interval(script, freq):
         alert still comes once per frequency."""
     if script == "monitor_tamper":
         return max(SESSION_MONITOR_INTERVAL_S, 1.0)
+    if script in CUBICLE_CODES:
+        return 1.0 / CUBICLE_FPS                 # continuous feed: the cubicle rules are timed in seconds
+    if script == "tablet":
+        return TABLET_STEP_S                     # tablet_det.wants() then keeps only the frames it needs
     try:
         f = float(freq) if freq else 120.0
     except (TypeError, ValueError):
@@ -1510,6 +1576,11 @@ class _CameraSchedule:
         return out, cooldowns
 
 
+# How often a session producer asks its schedule for due analytics: 4x a second, or the cubicle rate.
+# (always the cubicle rate now: any exam can choose proximity_cubicle; planning is cheap)
+_SESSION_PLAN_STEP = min(0.25, 1.0 / CUBICLE_FPS)
+
+
 def session_producer(cfg, queues, session_file, slot, fb):
     """One camera of a shift session: keep its (sub)stream open while any analytic needs it,
     drain it continuously, and hand a frame on only when an analytic is due for this camera.
@@ -1568,6 +1639,7 @@ def session_producer(cfg, queues, session_file, slot, fb):
                 cap.release()
                 continue
             last_good, next_plan = time.time(), 0.0
+            cub_pacer, cub_due = None, 0.0                      # cubicle group: adaptive even feed (CUBICLE_ADAPTIVE)
             while not STOP:
                 if not cap.grab():
                     if time.time() - last_good > 15:          # no frame for 15 s: stream is dead
@@ -1581,7 +1653,7 @@ def session_producer(cfg, queues, session_file, slot, fb):
                     logger.info(f"[session] stream open → {label}")
                 if last_good < next_plan:
                     continue                                    # keep draining; plan 4x a second
-                next_plan = last_good + 0.25
+                next_plan = _next_slot(next_plan, last_good, _SESSION_PLAN_STEP)
                 todo = sched.plan(last_good)
                 if not todo:
                     continue
@@ -1612,6 +1684,14 @@ def session_producer(cfg, queues, session_file, slot, fb):
                     cds = {s_: cooldowns[s_] for s_ in scripts if s_ in cooldowns}
                     if cds:
                         pkt["cooldowns"] = cds
+                    if group == "cubicle":
+                        if cub_pacer is None or cub_pacer.q is not q:
+                            cub_pacer = _CubiclePacer(q)
+                        if last_good < cub_due - 0.5 * cub_pacer.step():
+                            continue                            # not due on the adaptive timetable
+                        cub_pacer.put(pkt)
+                        cub_due = _next_slot(cub_due, last_good, cub_pacer.step())
+                        continue
                     try:
                         q.put(pkt, timeout=0.05)
                     except queue_module.Full:
@@ -1635,6 +1715,15 @@ def _host_free_mem_gb():
         return psutil.virtual_memory().available / 1e9
     except Exception:
         return float("inf")
+
+
+# Detector process kinds of a shift session (see _session_group).
+# The cubicle and tablet processes start only when an exam's session has one of their analytics (ensure_workers).
+_SESSION_GROUPS = ("person", "phone", "monitor", "cubicle", "tablet")
+# Analytics with a continuous feed that must never be held after an alert (the cubicle rules need every frame).
+_CUBICLE_SET = set(CUBICLE_CODES)
+# Analytics that keep per-camera state over the shift and pick their own frames: no hold, no confirm frames.
+_SELF_PACED = {"tablet"}
 
 
 def run_rtsp_session(exam_id, shift_id):
@@ -1665,16 +1754,18 @@ def run_rtsp_session(exam_id, shift_id):
     idx = _session_script_index()
     n_person, n_monitor = max(SESSION_PERSON_PROCS, 1), max(SESSION_MONITOR_PROCS, 1)
     q_names = ([f"person-{k + 1}" for k in range(n_person)] + ["phone"]
-               + [f"monitor-{k + 1}" for k in range(n_monitor)])
+               + [f"monitor-{k + 1}" for k in range(n_monitor)]
+               + [f"cubicle-{k + 1}" for k in range(CUBICLE_PROCS)]
+               + [f"tablet-{k + 1}" for k in range(TABLET_PROCS)])
     qs = {name: mp.Queue(maxsize=SESSION_QUEUE_SIZE) for name in q_names}
     fb = {
         "idx": idx,
         "confirm": mp.Array("d", SESSION_MAX_STREAMS * len(idx), lock=False),
         "hold": mp.Array("d", SESSION_MAX_STREAMS * len(idx), lock=False),
         "load": mp.Array("d", [1.0] * len(q_names), lock=False),
-        "load_i": {g: [i for i, n in enumerate(q_names) if n.startswith(g)] for g in ("person", "phone", "monitor")},
+        "load_i": {g: [i for i, n in enumerate(q_names) if n.startswith(g)] for g in _SESSION_GROUPS},
     }
-    queues = {g: [qs[n] for n in q_names if n.startswith(g)] for g in ("person", "phone", "monitor")}
+    queues = {g: [qs[n] for n in q_names if n.startswith(g)] for g in _SESSION_GROUPS}
     queues.update({
               # every side queue exists from the start: producers keep the queues they were started with
               "side": {s: mp.Queue(maxsize=QUEUE_SIZE * 2) for s in SESSION_SIDE_SCRIPTS}})
@@ -1684,7 +1775,7 @@ def run_rtsp_session(exam_id, shift_id):
         return sorted(s for s in conf if _session_group(s) == group and s in UNIFIED_SCRIPTS)
 
     def ensure_workers(conf):
-        for group in ("person", "phone", "monitor"):
+        for group in _SESSION_GROUPS:
             scripts = scripts_of(conf, group)
             if not scripts:
                 continue
@@ -1698,8 +1789,8 @@ def run_rtsp_session(exam_id, shift_id):
                 opts = {"name": name, "confirm": fb["confirm"], "hold": fb["hold"], "idx": idx,
                         "load": fb["load"], "load_i": q_names.index(name), "qmax": SESSION_QUEUE_SIZE,
                         "confirm_s": SESSION_CONFIRM_S, "max_age_s": SESSION_MAX_FRAME_AGE_S,
-                        "no_hold": sorted(SESSION_TRACKING | {"monitor_tamper"}),
-                        "no_feedback": ["monitor_tamper"]}
+                        "no_hold": sorted(SESSION_TRACKING | {"monitor_tamper"} | _CUBICLE_SET | _SELF_PACED),
+                        "no_feedback": ["monitor_tamper"] + sorted(_CUBICLE_SET | _SELF_PACED)}
                 p = mp.Process(target=_worker_process_entry,
                                args=("unified_detector", "unified_worker", qs[name], scripts, opts),
                                name=f"Worker-{name}", daemon=True)
@@ -1889,6 +1980,90 @@ def _session_camera_pool(exam_id, shift_id):
     return pool
 
 
+def _next_slot(due, now, step):
+    """Next time a frame is due on a fixed timetable of `step` seconds. "At least `step` after the last
+    frame" rounds every gap UP to a whole number of camera frames (an 8 fps camera gave 4 fps instead of
+    5, 27 Nov); stepping the due time by exactly `step` keeps the average at 1/step, also when single
+    frames arrive late (jittery streams). More than two steps late (a real stall): start again from now
+    instead of bursting to catch up."""
+    return due + step if now < due + 2 * step else now + step
+
+
+class _CubiclePacer:
+    """One camera's feed rate into its cubicle process queue (CUBICLE_ADAPTIVE). AIMD on the shared queue's
+    fill, updated per second of time (not per frame, so fast and slow cameras converge to the same rate):
+    over half full or full -> rate x0.7 per second; under a quarter full -> +0.05 frames/s per second."""
+
+    def __init__(self, q):
+        self.q = q
+        self.fps = min(CUBICLE_FPS, max(CUBICLE_MIN_FPS, CUBICLE_START_FPS)) if CUBICLE_ADAPTIVE else CUBICLE_FPS
+        self.t = None
+
+    def step(self):
+        return 1.0 / self.fps
+
+    def put(self, packet):
+        ok = True
+        try:
+            self.q.put_nowait(packet)
+        except queue_module.Full:
+            ok = False
+        now = time.time()
+        dt, self.t = (0.0 if self.t is None else min(now - self.t, 10.0)), now
+        if CUBICLE_ADAPTIVE:
+            try:
+                fill = self.q.qsize() / float(max(1, CUBICLE_QUEUE_SIZE))
+            except (NotImplementedError, OSError):
+                fill = 0.0 if ok else 1.0
+            if not ok or fill > 0.5:
+                self.fps = max(CUBICLE_MIN_FPS, self.fps * (0.7 ** max(dt, 0.2)))
+            elif fill < 0.25:
+                self.fps = min(CUBICLE_FPS, self.fps + 0.05 * dt)
+        return ok
+
+
+def _cubicle_shard(key, n):
+    """The cubicle process a camera always goes to (stable across restarts)."""
+    import zlib
+    return zlib.crc32(str(key).encode()) % max(n, 1)
+
+
+def _cubicle_cap(keys, tag):
+    """The proximity camera keys that get cubicle proximity (CUBICLE_MAX_CAMERAS); logs the ones skipped."""
+    keys = sorted(set(keys))
+    if CUBICLE_CAMERAS:
+        pinned = [k for k in keys if k in CUBICLE_CAMERAS]
+        logger.warning(f"[cubicle {tag}] CUBICLE_CAMERAS: proximity on {pinned}; "
+                       f"{len(keys) - len(pinned)} other proximity camera(s) skipped")
+        keys = pinned
+    if CUBICLE_MAX_CAMERAS <= 0 or len(keys) <= CUBICLE_MAX_CAMERAS:
+        return set(keys)
+    kept, skipped = keys[:CUBICLE_MAX_CAMERAS], keys[CUBICLE_MAX_CAMERAS:]
+    logger.warning(f"[cubicle {tag}] CUBICLE_MAX_CAMERAS={CUBICLE_MAX_CAMERAS}: proximity on {kept}; "
+                   f"{len(skipped)} other proximity camera(s) skipped: {skipped[:20]}{' ...' if len(skipped) > 20 else ''}")
+    return set(kept)
+
+
+def _start_cubicle_workers(tag):
+    """CUBICLE_PROCS unified-detector processes that run ONLY the cubicle proximity codes (CUBICLE_CODES:
+    proximity_cubicle, and proximity with PROXIMITY_ENGINE=cubicle). Returns (queues, processes)."""
+    queues, procs = [], []
+    codes = sorted(CUBICLE_CODES)
+    for k in range(CUBICLE_PROCS):
+        q = mp.Queue(maxsize=CUBICLE_QUEUE_SIZE)
+        p = mp.Process(target=_worker_process_entry,
+                       args=("unified_detector", "unified_worker", q, codes, None, codes),
+                       name=f"Worker-cubicle-{tag}-{k + 1}", daemon=True)
+        p.start()
+        _register_child_process(p)
+        queues.append(q); procs.append(p)
+    logger.info(f"Started {CUBICLE_PROCS} cubicle proximity detector(s) ({tag}, pids "
+                f"{[p.pid for p in procs]}); proximity cameras get a continuous feed of "
+                + (f"up to {CUBICLE_FPS:g} frames/s, shared evenly at the rate the GPU sustains (adaptive, "
+                   f">= {CUBICLE_MIN_FPS:g})" if CUBICLE_ADAPTIVE else f"{CUBICLE_FPS:g} frames/s"))
+    return queues, procs
+
+
 def run_rtsp_pipeline(camera_group, max_concurrent=MAX_CONCURRENT, unified=None):
     """
     FIXED: 
@@ -1941,6 +2116,24 @@ def run_rtsp_pipeline(camera_group, max_concurrent=MAX_CONCURRENT, unified=None)
 
     unified_scripts = (unique_scripts & UNIFIED_SCRIPTS) if unified else set()
     per_script = unique_scripts - unified_scripts   # all of them in legacy mode
+    if PROXIMITY_CUBICLE and not unified and "proximity" in unique_scripts:
+        logger.warning("PROXIMITY_ENGINE=cubicle needs UNIFIED_DETECTOR=1; proximity runs the per-script "
+                       "close_proximity worker on this run")
+    _unified_only = {"phone_tablet", "proximity_cubicle", "tablet"} & set(unique_scripts)
+    if _unified_only and not unified:
+        logger.error(f"{sorted(_unified_only)} run only with UNIFIED_DETECTOR=1 - NOT running them on this run")
+
+    # PROXIMITY_ENGINE=cubicle: proximity runs in its own detector processes on a continuous feed;
+    # the main unified worker runs the camera's other analytics (and is told to skip proximity).
+    cubicle = bool(CUBICLE_CODES & set(unified_scripts))
+    cubicle_queues = []
+    cubicle_slot = {}
+    main_only = None
+    if cubicle:
+        cubicle_queues, cubicle_procs = _start_cubicle_workers("rtsp")
+        worker_processes.extend(cubicle_procs)
+        unified_scripts = unified_scripts - CUBICLE_CODES
+        main_only = sorted(unified_scripts)
 
     if unified_scripts:
         # Scaling Path A: ONE shared worker for every model-based analytic.
@@ -1948,7 +2141,8 @@ def run_rtsp_pipeline(camera_group, max_concurrent=MAX_CONCURRENT, unified=None)
         unified_queue = mp.Queue(maxsize=int(os.environ.get("UNIFIED_QUEUE_SIZE", "256")))
         p = mp.Process(
             target=_worker_process_entry,
-            args=("unified_detector", "unified_worker", unified_queue, sorted(unified_scripts)),
+            args=("unified_detector", "unified_worker", unified_queue, sorted(unified_scripts))
+                 + ((None, main_only) if main_only is not None else ()),
             name="Worker-unified",
             daemon=True
         )
@@ -1980,9 +2174,17 @@ def run_rtsp_pipeline(camera_group, max_concurrent=MAX_CONCURRENT, unified=None)
             worker_processes.append(p)
             logger.info(f"Started shared worker for: {script} (pid={p.pid})")
 
-    if unified_queue is None and not script_queues:
+    if unified_queue is None and not script_queues and not cubicle_queues:
         logger.error("No workers could be started — aborting RTSP pipeline. Check worker imports.")
         return
+
+    if cubicle:
+        keep = _cubicle_cap(sorted({f"{c['camera_id']}_{c.get('ch_no') or c.get('camera_no', '1')}" for c in camera_group
+                                    if c.get("script_code") in CUBICLE_CODES}), "rtsp")
+        camera_group = [c for c in camera_group if c.get("script_code") not in CUBICLE_CODES
+                        or f"{c['camera_id']}_{c.get('ch_no') or c.get('camera_no', '1')}" in keep]
+        # cameras go to the cubicle processes in turn (a hash put both test cameras in one process, 27 Nov)
+        cubicle_slot = {label: i % len(cubicle_queues) for i, label in enumerate(sorted(keep))}
 
     # 4. Group cameras by label for producers
     grouped = {}
@@ -2003,7 +2205,8 @@ def run_rtsp_pipeline(camera_group, max_concurrent=MAX_CONCURRENT, unified=None)
     rr_grouped, continuous_grouped = dict(grouped), {}
     if rr_mode:
         for label, configs in grouped.items():
-            if {c.get("script_code") for c in configs} & CONTINUOUS_SCRIPTS:
+            cam_scripts = {c.get("script_code") for c in configs}
+            if cam_scripts & CONTINUOUS_SCRIPTS or (cubicle and cam_scripts & CUBICLE_CODES):
                 continuous_grouped[label] = rr_grouped.pop(label)
     rr_thread = None
     if rr_mode and rr_grouped:
@@ -2014,7 +2217,8 @@ def run_rtsp_pipeline(camera_group, max_concurrent=MAX_CONCURRENT, unified=None)
         rr_thread.start()
     if continuous_grouped:
         logger.info(f"CONTINUOUS: {len(continuous_grouped)} cameras get a persistent stream "
-                    f"({sorted(CONTINUOUS_SCRIPTS)}; {SAMPLE_FPS:g} frames/s each)")
+                    f"({sorted(CONTINUOUS_SCRIPTS | (CUBICLE_CODES if cubicle else set()))}; "
+                    f"{SAMPLE_FPS:g} frames/s each, cubicle proximity {CUBICLE_FPS:g})")
 
     # 5b. Continuous-producer mode (default): one persistent producer per camera.
     sem = threading.Semaphore(max_concurrent)
@@ -2038,12 +2242,15 @@ def run_rtsp_pipeline(camera_group, max_concurrent=MAX_CONCURRENT, unified=None)
                 # of its classical-CV analytics; all fed from this one capture.
                 cam_scripts = {cfg.get("script_code") for cfg in configs if cfg.get("script_code")}
                 enabled_scripts = sorted(cam_scripts & UNIFIED_SCRIPTS)
-                producer_queues = ([unified_queue] if enabled_scripts else []) + [
+                fast = ([cubicle_queues[cubicle_slot.get(label, _cubicle_shard(label, len(cubicle_queues)))]]
+                        if cubicle and cam_scripts & CUBICLE_CODES else [])
+                main_enabled = [s for s in enabled_scripts if not (fast and s in CUBICLE_CODES)]
+                producer_queues = ([unified_queue] if main_enabled and unified_queue is not None else []) + [
                     script_queues[s] for s in sorted(cam_scripts) if s in script_queues]
-                if not producer_queues:
+                if not producer_queues and not fast:
                     logger.warning(f"No worker for camera {label} ({sorted(cam_scripts)}) — skipping")
                     return
-                producer_args = (configs, producer_queues, pre_token, enabled_scripts)
+                producer_args = (configs, producer_queues, pre_token, enabled_scripts, fast)
             else:
                 producer_queues = []
                 for cfg in configs:
@@ -2089,7 +2296,7 @@ def run_rtsp_pipeline(camera_group, max_concurrent=MAX_CONCURRENT, unified=None)
 
     # 6. Clean up workers
     logger.info("All producers finished. Stopping workers...")
-    for q in ([unified_queue] if unified_queue is not None else []) + list(script_queues.values()):
+    for q in ([unified_queue] if unified_queue is not None else []) + list(script_queues.values()) + cubicle_queues:
         try:
             q.put(None)
         except Exception:
@@ -2354,6 +2561,9 @@ UNIFIED_SCRIPTS = {
     # Unified-only: no per-script worker, so it doesn't run with
     # UNIFIED_DETECTOR=0 / UNIFIED_HLS=0.
     "monitor_tamper",
+    # Dec 2026 (Tablet-Integration), unified-only too: phone for tablet exams, the cubicle proximity system chosen
+    # per exam, and the exam-tablet audit.
+    "phone_tablet", "proximity_cubicle", "tablet",
 }
 
 # A visit opens the stream, grabs a short burst and releases. RTSP bursts 2
@@ -2486,6 +2696,108 @@ def _hls_unified_persistent(cfg, stop_event, unified_queue, side_queues=None, st
             with _hls_unified_stats_lock:
                 _hls_unified_stats["reconnects"] += 1
             stop_event.wait(HLS_PERSIST_RECONNECT_BACKOFF)
+
+
+def _hls_cubicle_capture(cfg, stop_event, queue):
+    """PROXIMITY_ENGINE=cubicle: hold one HLS stream open for the whole shift and hand CUBICLE_FPS frames/s to
+    the camera's cubicle proximity process. HLS delivers video in multi-second bursts, so frames are sampled
+    and time-stamped by the STREAM's own clock (anchored to wall-clock time at each (re)connect), never by
+    arrival time - the same reader cubicle_proximity/run_camera.py's LiveReader was tested with. Time never
+    goes backwards across reconnects; a full queue drops the frame (no growing lag)."""
+    from tcs_hls_utils import extract_hls_streaming_url, test_hls_stream, open_hls_stream
+
+    ch_no    = cfg.get("ch_no") or cfg.get("camera_no") or cfg.get("camera_id")
+    initial  = cfg.get("cctv_url") or cfg.get("stream_url") or cfg.get("url", "")
+    if not initial:
+        return
+    pacer, t_out = _CubiclePacer(queue), 0.0      # adaptive, even feed rate (CUBICLE_ADAPTIVE)
+    base = {"device_id": cfg.get("camera_id", ""), "ch_no": ch_no, "camera_no": ch_no,
+            "exam_id": cfg.get("exam_id", "0"), "shift_id": cfg.get("shift_id") or os.environ.get("SHIFT_ID", "0"),
+            "tc_code": str(cfg.get("tc_code") or cfg.get("TC_CODE") or ""), "source_type": "HLS",
+            "enabled_scripts": [cfg.get("script_code") or "proximity_cubicle"],
+            "classification": cfg.get("classification", "")}
+    while not stop_event.is_set():
+        cap = None
+        try:
+            hls = extract_hls_streaming_url(initial)
+            if not hls or not test_hls_stream(hls):
+                stop_event.wait(HLS_PERSIST_RECONNECT_BACKOFF)
+                continue
+            cap = open_hls_stream(hls)
+            if cap is None or not cap.isOpened():
+                stop_event.wait(HLS_PERSIST_RECONNECT_BACKOFF)
+                continue
+            anchor, last = None, None          # (stream pts, wall time) of the first frame after (re)connect
+            while not stop_event.is_set():
+                if not cap.grab():
+                    break
+                now = time.time()
+                pts = (cap.get(cv2.CAP_PROP_POS_MSEC) or 0.0) / 1000.0
+                if pts <= 0 or (last is not None and (pts < last - 1.0 or pts > last + 30.0)):
+                    anchor = None              # no / broken stream clock -> re-anchor
+                if anchor is None:
+                    anchor, last = (pts if pts > 0 else 0.0, now), None
+                t = anchor[1] + ((pts - anchor[0]) if pts > 0 else (now - anchor[1]))
+                # stream clock with a 5% tolerance, exactly as the package's tested LiveReader (run_camera.py);
+                # measured on a jittery recording it is as close to 5 fps as the fixed timetable (4.85 vs 4.74)
+                if last is not None and (pts if pts > 0 else t) - last < pacer.step() * 0.95:
+                    continue
+                ok, frame = cap.retrieve()
+                if not ok or frame is None or frame.ndim != 3 or frame.size == 0:
+                    continue
+                last = pts if pts > 0 else t
+                t_out = max(t, t_out + 1e-3)
+                ok_put = pacer.put(dict(base, frame=frame, captured_at=t_out))
+                with _hls_unified_stats_lock:
+                    _hls_unified_stats["pushed" if ok_put else "dropped"] += 1
+        except Exception as exc:
+            logger.debug("[CubicleHLS] capture error ch=%s: %s", ch_no, exc)
+        finally:
+            if cap is not None:
+                try:
+                    cap.release()
+                except Exception:
+                    pass
+        if not stop_event.is_set():
+            stop_event.wait(HLS_PERSIST_RECONNECT_BACKOFF)
+
+
+def _run_cubicle_hls(configs, stop_event, queues, reload_fn=None):
+    """One held-open capture thread per cubicle proximity HLS camera (never round-robin: the seat map and the
+    timed rules need the camera continuously). With reload_fn, cameras that become eligible later are added."""
+    started = {}
+
+    keep = _cubicle_cap(sorted({_cam_key(c) for c in configs if c.get("script_code") in CUBICLE_CODES}), "hls")
+
+    def start(cfgs):
+        for c in cfgs:
+            if c.get("script_code") not in CUBICLE_CODES:
+                continue
+            k = _cam_key(c)
+            if k in started or ((CUBICLE_CAMERAS or CUBICLE_MAX_CAMERAS > 0) and k not in keep
+                                and (CUBICLE_CAMERAS and k not in CUBICLE_CAMERAS
+                                     or CUBICLE_MAX_CAMERAS > 0 and len(started) >= CUBICLE_MAX_CAMERAS)):
+                continue
+            q = queues[len(started) % len(queues)]     # in turn, so the processes share the cameras evenly
+            t = threading.Thread(target=_hls_cubicle_capture, args=(c, stop_event, q),
+                                 name=f"CubicleHLS-{k}", daemon=True)
+            t.start()
+            started[k] = t
+            time.sleep(0.1)                    # stagger the opens
+
+    start(configs)
+    logger.info("[CubicleHLS] %d proximity cameras held open at %g frames/s", len(started), CUBICLE_FPS)
+    while not stop_event.wait(CAMERA_REFRESH_S if (reload_fn is not None and CAMERA_REFRESH_S > 0) else 3600):
+        if reload_fn is None or CAMERA_REFRESH_S <= 0:
+            continue
+        try:
+            before = len(started)
+            start(reload_fn())
+            if len(started) > before:
+                logger.info("[CubicleHLS refresh] %d new proximity camera(s) -> %d held open",
+                            len(started) - before, len(started))
+        except Exception as e:
+            logger.warning("[CubicleHLS refresh] camera re-read failed: %s", e)
 
 
 def _hls_unified_capture(cfg, stop_event, unified_queue, side_queues=None, state=None):
@@ -2652,15 +2964,24 @@ def _hls_capture_supervisor(configs, reload_fn, stop_event, unified_queue, side_
 
 def run_hls_pipeline(camera_group, reload_fn=None, job_scripts=None):
     if not (UNIFIED_DETECTOR and UNIFIED_HLS):
+        _unified_only = {"phone_tablet", "proximity_cubicle", "tablet"} & {c.get("script_code") for c in camera_group}
+        if _unified_only:
+            logger.error(f"{sorted(_unified_only)} run only with UNIFIED_DETECTOR=1 and UNIFIED_HLS=1 - NOT running "
+                         "them on this run")
+        if PROXIMITY_CUBICLE and any(c.get("script_code") == "proximity" for c in camera_group):
+            logger.warning("PROXIMITY_ENGINE=cubicle needs UNIFIED_DETECTOR=1 and UNIFIED_HLS=1; proximity runs "
+                           "the per-script close_proximity worker on this run")
         return _run_hls_pipeline_per_script(camera_group)
 
     # Split: analytics the shared detector serves; classical-CV ones (tamper /
     # inversion) that run on their own queue worker but share the SAME capture;
     # and anything else, which keeps its own per-script HLS path.
-    unified_cams, side_cams, other_cams = [], [], []
+    unified_cams, side_cams, other_cams, cubicle_cams = [], [], [], []
     for c in camera_group:
         sc = c.get("script_code")
-        if sc in UNIFIED_SCRIPTS:
+        if sc in CUBICLE_CODES:
+            cubicle_cams.append(c)             # its own held-open capture and detector processes, below
+        elif sc in UNIFIED_SCRIPTS:
             unified_cams.append(c)
         elif sc in HLS_SIDE_SCRIPTS:
             side_cams.append(c)
@@ -2693,7 +3014,7 @@ def run_hls_pipeline(camera_group, reload_fn=None, job_scripts=None):
         side_scripts = sorted({s for c in unified_configs for s in c["side_scripts"]})
         if reload_fn is not None and job_scripts:
             # a refresh can make a camera eligible for an analytic that had none at launch: have its worker up
-            all_scripts = sorted(set(all_scripts) | (set(job_scripts) & UNIFIED_SCRIPTS))
+            all_scripts = sorted(set(all_scripts) | (set(job_scripts) & UNIFIED_SCRIPTS - _CUBICLE_SET))
             side_scripts = sorted(set(side_scripts) | (set(job_scripts) & HLS_SIDE_SCRIPTS))
         logger.info(
             "HLS UNIFIED: %d analytic-camera pairs -> %d distinct cameras (%.1fx fewer opens); "
@@ -2759,6 +3080,17 @@ def run_hls_pipeline(camera_group, reload_fn=None, job_scripts=None):
                 kwargs={"label": "UnifiedHLS", "extra_args": (unified_queue, side_queues)},
                 daemon=True,
             )
+        t.start()
+        threads.append(t)
+
+    # PROXIMITY_ENGINE=cubicle: proximity cameras are held open at CUBICLE_FPS into their own processes.
+    cubicle_queues = []
+    if cubicle_cams or (reload_fn is not None and CUBICLE_CODES & set(job_scripts or ())):
+        cubicle_queues, _ = _start_cubicle_workers("hls")
+        worker_queues.extend(cubicle_queues)
+        cubicle_stop = threading.Event()
+        t = threading.Thread(target=_run_cubicle_hls, args=(cubicle_cams, cubicle_stop, cubicle_queues),
+                             kwargs={"reload_fn": reload_fn}, name="CubicleHLS", daemon=True)
         t.start()
         threads.append(t)
 

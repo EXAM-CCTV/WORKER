@@ -251,6 +251,9 @@ def _sync_extract_hls_url(initial_url: str) -> Optional[str]:
     Blocking — runs in thread-pool.
     Tries 3 methods to find a .m3u8 URL in the camera portal response.
     """
+    # 4 Dec 2026: a link that already IS a stream (.m3u8) is not a portal page - use it as it is
+    if str(initial_url).split("?")[0].lower().endswith(".m3u8"):
+        return initial_url
     if not initial_url:
         return None
     try:
@@ -298,6 +301,9 @@ async def _async_extract_hls_url(
     slots; tasks waiting >4 s in the queue were killed by wait_for before
     they ever ran, producing 100 % "timeout" failures.
     """
+    # 4 Dec 2026: a link that already IS a stream (.m3u8) is not a portal page - use it as it is
+    if str(initial_url).split("?")[0].lower().endswith(".m3u8"):
+        return initial_url
     if not initial_url:
         return None
     try:
