@@ -56,12 +56,14 @@ jobs:
             echo "COMPOSE_FILE=deploy/docker-compose.dev.yml"       >> "$GITHUB_ENV"
             echo "IMAGE=ghcr.io/aman-tiwari18/cctv-worker"          >> "$GITHUB_ENV"
             echo "IMAGE_TAG=uat"                                    >> "$GITHUB_ENV"
+            echo "COMPOSE_OVERRIDE=${{ vars.COMPOSE_OVERRIDE_DEV }}" >> "$GITHUB_ENV"
           else
             echo "IS_UAT=true"                                      >> "$GITHUB_ENV"
             echo "DEPLOY_DIR=/data/new_dev/worker"                  >> "$GITHUB_ENV"
             echo "COMPOSE_FILE=deploy/docker-compose.uat.yml"       >> "$GITHUB_ENV"
             echo "IMAGE=$(echo "${{ vars.WORKER_IMAGE || 'cctv-worker' }}" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_ENV"
             echo "IMAGE_TAG=uat-${{ github.sha }}"                  >> "$GITHUB_ENV"
+            echo "COMPOSE_OVERRIDE=${{ vars.COMPOSE_OVERRIDE }}"    >> "$GITHUB_ENV"
           fi
 
       # ── uat: build + push the image on the prod2 GPU runner ──────────────────
@@ -93,9 +95,15 @@ jobs:
       - name: Deploy container (Compose v2)
         run: |
           cd "$DEPLOY_DIR"
-          # optional extra compose file (repo variable COMPOSE_OVERRIDE), e.g. a host-specific GPU override
-          OVERRIDE="${{ vars.COMPOSE_OVERRIDE }}"
-          OPT=(); [ -n "$OVERRIDE" ] && OPT=(-f "$OVERRIDE")
+          # optional extra compose file, per environment (repo variables COMPOSE_OVERRIDE for uat,
+          # COMPOSE_OVERRIDE_DEV for develop), e.g. a host-specific GPU override. One shared value
+          # pointed dev at p005's file, which does not exist there, and every dev deploy failed.
+          OVERRIDE="$COMPOSE_OVERRIDE"
+          OPT=()
+          if [ -n "$OVERRIDE" ]; then
+            [ -f "$OVERRIDE" ] || { echo "::error::compose override $OVERRIDE (set for ${{ github.ref_name }}) not found on this host"; exit 1; }
+            OPT=(-f "$OVERRIDE")
+          fi
           IMAGE="$IMAGE" IMAGE_TAG="$IMAGE_TAG" \
             docker compose --project-directory "$DEPLOY_DIR" -f "$COMPOSE_FILE" "${OPT[@]}" up -d
           docker compose --project-directory "$DEPLOY_DIR" -f "$COMPOSE_FILE" "${OPT[@]}" ps
