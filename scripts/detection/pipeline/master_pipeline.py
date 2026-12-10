@@ -1092,6 +1092,9 @@ def order_urls(urls):
     
 #     return cap
 
+_CAPTURE_THREADS = 0   # video decoder threads per capture; 0 = FFmpeg's default (one per CPU)
+
+
 def open_video_capture(stream_url, timeout_ms=10000):
     """
     Open a video capture with robust settings.
@@ -1115,7 +1118,8 @@ def open_video_capture(stream_url, timeout_ms=10000):
 
     # CRITICAL: Use CAP_FFMPEG explicitly to prevent CAP_IMAGES misrouting
     # Keep URL encoded - DSS servers require %24 for $ and %26 for &
-    cap = cv2.VideoCapture(stream_url, cv2.CAP_FFMPEG)
+    cap = (cv2.VideoCapture(stream_url, cv2.CAP_FFMPEG, [cv2.CAP_PROP_N_THREADS, _CAPTURE_THREADS])
+           if _CAPTURE_THREADS else cv2.VideoCapture(stream_url, cv2.CAP_FFMPEG))
 
     # TCP transport for RTSP (prevents UDP packet loss behind NAT/firewall)
     if stream_url.startswith("rtsp"):
@@ -1581,6 +1585,28 @@ class _CameraSchedule:
 _SESSION_PLAN_STEP = min(0.25, 1.0 / CUBICLE_FPS)
 
 
+# One process per camera: left alone, numpy, OpenCV and the decoder each start a thread pool as big as
+# the worker's CPU set (~100 threads per camera). SESSION_READER_THREADS=0 restores that.
+SESSION_READER_THREADS = int(os.environ.get("SESSION_READER_THREADS", "1"))
+_THREAD_ENV = ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS")
+
+
+def _start_reader(process):
+    """Start a camera reader with the thread-pool limits in its environment (the detectors keep theirs):
+    numpy sizes its pool at import, so the child must be born with them."""
+    saved = {k: os.environ.get(k) for k in _THREAD_ENV}
+    try:
+        if SESSION_READER_THREADS > 0:
+            os.environ.update({k: str(SESSION_READER_THREADS) for k in _THREAD_ENV})
+        process.start()
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
 def session_producer(cfg, queues, session_file, slot, fb):
     """One camera of a shift session: keep its (sub)stream open while any analytic needs it,
     drain it continuously, and hand a frame on only when an analytic is due for this camera.
@@ -1590,6 +1616,10 @@ def session_producer(cfg, queues, session_file, slot, fb):
     "hold" (alert saved: nothing before t) and "load" (per detector queue: stretch intervals
     by this factor while the detector is behind)."""
     import random
+    global _CAPTURE_THREADS
+    if SESSION_READER_THREADS > 0:
+        _CAPTURE_THREADS = SESSION_READER_THREADS
+        cv2.setNumThreads(SESSION_READER_THREADS)
     device_id    = cfg.get("camera_id") or cfg.get("device_id", "")
     camera_no    = cfg.get("ch_no") or cfg.get("camera_no", "1")
     camera_id_pk = cfg.get("camera_id_pk", "")
@@ -1881,7 +1911,7 @@ def run_rtsp_session(exam_id, shift_id):
                 slot = free_slots.pop()
                 pp = mp.Process(target=session_producer, args=(pool[key], queues, SESSION_FILE, slot, fb),
                                 name=f"Session-{key}", daemon=True)
-                pp.start(); _register_child_process(pp); producers[key] = (pp, slot)
+                _start_reader(pp); _register_child_process(pp); producers[key] = (pp, slot)
                 opened += 1; started += 1
                 if started % 100 == 0:
                     logger.info(f"[session] {started} new streams started ({len(producers)} open)")
