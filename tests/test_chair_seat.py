@@ -44,7 +44,7 @@ ENTRY = {"chair_seat": M.evaluate, "missing_candidate": MC.evaluate}
 
 
 def run(sitting_at, until, persons=None, unsure_at=None, gaps=(), key="9001", chairs=None, rows=None,
-        kinds=("chair_seat",)):
+        kinds=("chair_seat",), cooldown=0):
     """Drive one camera through evaluate() of each analytic in kinds, in that order on every frame, as
     unified_detector does. sitting_at(t) -> sitting boxes at t seconds after the start.
     gaps: [(from, to)] seconds with no frames at all. Returns (alerts, tracker)."""
@@ -65,7 +65,7 @@ def run(sitting_at, until, persons=None, unsure_at=None, gaps=(), key="9001", ch
             res = dict(frame=FRAME, sitting=sitting_at(t), unsure=(unsure_at(t) if unsure_at else []),
                        models=models, damaged=False)
             for k in kinds:
-                alerts += ENTRY[k](res, FRAME, states[k], T0 + t, f"dev_{key}", 0, "exam1_shift1")
+                alerts += ENTRY[k](res, FRAME, states[k], T0 + t, f"dev_{key}", cooldown, "exam1_shift1")
         t += 1.0
     return alerts, states[kinds[0]]["chair_seat"]
 
@@ -248,7 +248,7 @@ def test_registered_everywhere():
     assert U.model_for("chair_seat") == "chair_seat"
     assert "chair_seat" in U.EVALUATORS and hasattr(U.EVALUATORS["chair_seat"], "flush")
     assert U.STATEFUL_SPEC["chair_seat"] == ("chair_seat_det", "chair_seat_detection")
-    assert U.COOLDOWNS["chair_seat"] == 0
+    assert U.COOLDOWNS["chair_seat"] == 120
     from detection_models import BACKENDS, ChairSeatBackend
     assert isinstance(BACKENDS["chair_seat"], ChairSeatBackend)
     from pipeline import master_pipeline as P
@@ -340,17 +340,17 @@ def test_chair_check_is_off_by_default():
     assert not M.CHAIR_ON and M._rows_for("x_555001", "555001") is None
 
 
-def test_exit_count_goes_up_while_the_seat_stays_empty():
+def test_exit_count_goes_up_at_the_frequency_while_the_seat_stays_empty():
     at, until = seq((30, SIT), (100, GONE))
-    alerts, st = run(at, until, key="count")
-    assert counts(alerts) == [1, 2, 3]                          # exit ~20 s after leaving, then every 30 s
+    alerts, st = run(at, until, key="count", cooldown=30)      # the assignment's Frequency: 30 s
+    assert counts(alerts) == [1, 2, 3]                          # first detection ~20 s after leaving, then every 30 s
     assert len({a[2]["violation_chain"] for a in alerts}) == 1  # one absence, one chain
     assert missing(alerts) == []                                # Missing Candidate not assigned: nothing drawn for it
 
 
 def test_exit_count_resets_when_the_candidate_comes_back():
     at, until = seq((30, SIT), (70, GONE), (30, SIT), (70, GONE))
-    alerts, _ = run(at, until, key="reset")
+    alerts, _ = run(at, until, key="reset", cooldown=30)
     assert counts(alerts) == [1, 2, 1, 2]
     chains = [a[2]["violation_chain"] for a in alerts]
     assert chains[0] == chains[1] != chains[2] == chains[3]
@@ -359,7 +359,7 @@ def test_exit_count_resets_when_the_candidate_comes_back():
 def test_sitting_back_down_stops_the_count_before_the_return_is_confirmed():
     """A seated candidate seen again (return not yet confirmed, CONFIRM_RETURN_S) gets no further count."""
     at, until = seq((30, SIT), (49, GONE), (4, SIT), (30, SIT))
-    alerts, _ = run(at, until, key="sitting")
+    alerts, _ = run(at, until, key="sitting", cooldown=30)
     assert counts(alerts) == [1]
 
 
@@ -379,10 +379,23 @@ def test_missing_candidate_timer(name, parts, want):
         assert extra == {"issue": "missing_candidate"} and img.ndim == 3 and img.shape[1] == 1920
 
 
-def test_missing_timer_counts_from_the_last_frame_seen_in_the_seat():
-    at, until = seq((30, SIT), (310, GONE))
-    alerts, st = run(at, until, key="mfrom", kinds=("missing_candidate",))
-    assert len(missing(alerts)) == 1
+def test_missing_timer_starts_at_the_first_detection():
+    """First detection ~20 s after the candidate left: the alert comes 300 s after it, ~320 s after leaving."""
+    at, until = seq((30, SIT), (312, GONE))
+    alerts, _ = run(at, until, key="mfrom1", kinds=("chair_seat", "missing_candidate"))
+    assert missing(alerts) == [] and len(exits(alerts)) == 1
+    at, until = seq((30, SIT), (325, GONE))
+    alerts, _ = run(at, until, key="mfrom2", kinds=("chair_seat", "missing_candidate"))
+    kinds = [a[1] for a in alerts]
+    assert kinds.count("missing_candidate") == 1 and kinds.index("missing_candidate") > kinds.index("seat_exit")
+
+
+def test_without_a_frequency_the_count_comes_every_120_s():
+    at, until = seq((30, SIT), (300, GONE))
+    alerts, st = run(at, until, key="dflt")                     # no Frequency on the assignment (0 / None)
+    assert counts(alerts) == [1, 2, 3] and st["repeat_s"] == 120   # ~20 s, ~140 s, ~260 s after leaving
+    alerts, st = run(at, until, key="freq300", cooldown=300)
+    assert counts(alerts) == [1] and st["repeat_s"] == 300
 
 
 def test_both_analytics_share_one_tracker():
@@ -390,7 +403,7 @@ def test_both_analytics_share_one_tracker():
     one, st1 = run(at, until, key="solo")
     both, st2 = run(at, until, key="both", kinds=("chair_seat", "missing_candidate"))
     assert st2["frames"] == st1["frames"]                       # the seat is stepped once per sample, not twice
-    assert counts(both) == counts(one) and counts(one)[-1] == len(counts(one)) > 5
+    assert counts(both) == counts(one) == [1, 2, 3]
     assert len(missing(both)) == 1
 
 
@@ -398,7 +411,8 @@ def test_lost_video_during_an_absence_waits_before_timing_out():
     """After a hole in the video nothing is raised until the seat has been seen empty again for CONFIRM_EMPTY_S;
     a candidate who came back during the hole is seen sitting and the absence ends."""
     at, until = seq((30, SIT), (60, GONE), (400, GONE), (6, GONE), (40, SIT))   # first frames after the hole miss her
-    alerts, st = run(at, until, gaps=[(CAL + 90, CAL + 490)], key="mgap1", kinds=("chair_seat", "missing_candidate"))
+    alerts, st = run(at, until, gaps=[(CAL + 90, CAL + 490)], key="mgap1", kinds=("chair_seat", "missing_candidate"),
+                     cooldown=30)
     assert missing(alerts) == [] and counts(alerts) == [1, 2] and st["absent"] == {}
     at, until = seq((30, SIT), (60, GONE), (400, GONE), (40, GONE))
     alerts, _ = run(at, until, gaps=[(CAL + 90, CAL + 490)], key="mgap2", kinds=("chair_seat", "missing_candidate"))

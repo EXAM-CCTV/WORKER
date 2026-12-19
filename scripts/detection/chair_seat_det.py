@@ -3,13 +3,15 @@ Seat analytics on one shared seat tracker (Dec 2026), from the Chair-Analytics p
 (/root/Proximity-script/Chair-Analytics: seat_occupancy/ + chair_lines.py, run there by live_both.py):
 
   FREQUENT CHAIR EXIT (script code `chair_seat`, folder chair_seat_detection, event seat_exit)
-    A seated candidate leaves -> alert, count 1. While the seat stays empty, another alert every CHAIR_SEAT_REPEAT_S
-    (30 s): count 2, 3, ... (violation_count; violation_chain = one id per absence). The candidate sits back down
-    (confirmed: CONFIRM_RETURN_S seated) -> the count resets; the next departure starts again at 1.
+    A seated candidate leaves -> first detection, count 1. Like the other analytics' repeat counts (proximity), the
+    next detection of the same seat comes after the analytic's Frequency (the assignment's frequency set on the
+    dashboard, seconds: cooldown_s; none set: COOLDOWN_TIME_CHAIR_SEAT default 120 s): still empty then -> count 2,
+    3, ... (violation_count; violation_chain = one id per absence). The candidate sits back down (confirmed:
+    CONFIRM_RETURN_S seated) -> the count resets; the next departure starts again at 1.
   MISSING CANDIDATE (script code `missing_candidate`, folder missing_candidate_detection, event missing_candidate;
     entry points in missing_candidate_det.py)
-    The same absence, timed from the last frame the candidate was seen in the seat: still empty after
-    MISSING_CANDIDATE_S (300 s) -> ONE alert, the seat in a red box. Back before that -> the timer resets.
+    The same absence: the timer starts at the first detection (the departure); still away MISSING_CANDIDATE_S
+    (300 s) later -> ONE alert, the seat in a red box. Back before that -> the timer resets.
 
   Both read the same per-camera tracker (_trackers): calibration, the posture/person passes and the seat state run once
   per camera whichever of the two (or both) are assigned. After a video hole longer than MAX_STEP nothing is repeated
@@ -65,8 +67,9 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 SAMPLE_S = float(os.environ.get("CHAIR_SEAT_SAMPLE_S", "2"))      # live_both.py --sample (default 2)
 CALIB_S = float(os.environ.get("CHAIR_SEAT_CALIB_S", "180"))       # live.monitor calib_s
 CHAIR_ON = os.environ.get("CHAIR_SEAT_CHAIR", "0").strip() not in ("0", "false", "no", "")
-REPEAT_S = float(os.environ.get("CHAIR_SEAT_REPEAT_S", "30"))      # Frequent Chair Exit: next count while still empty
-MISSING_S = float(os.environ.get("MISSING_CANDIDATE_S", "300"))    # Missing Candidate: away this long -> alert
+DEFAULT_REPEAT_S = 120.0       # Frequent Chair Exit: next count if the assignment gives no frequency (as proximity)
+MISSING_S = float(os.environ.get("MISSING_CANDIDATE_S", "300"))    # Missing Candidate: this long after the first
+                                                                    # detection and still away -> alert
 CONFIG_DIR = os.environ.get("CHAIR_SEAT_CONFIG_DIR", "") or os.path.join(BASE_DIR, "results", "chair_seat_config")
 ROWS_DIR = os.environ.get("CHAIR_SEAT_ROWS_DIR", "") or os.path.join(CONFIG_DIR, "rows")
 SEATS_DIR = os.path.join(CONFIG_DIR, "seats")
@@ -184,7 +187,7 @@ def _init(state, t, key, session, frame_shape=None, kind="chair_seat"):
                 seats=[], boxes=[], cfg=[], refs={}, holding=set(), last_t=None, gaps=0, frames=0, departures=0,
                 held=0, rows=rows, watch=L.SlotWatch() if rows else None, chair_due=t, chair_pic=False,
                 chair_alerts=0, absent={}, resumed=None, repeats=0, missing=0, events=[], seq=0, readers=set(),
-                summary=False)
+                summary=False, repeat_s=DEFAULT_REPEAT_S)
             logger.info(f"[chair_seat] {key}: new session {session} - calibrating seats for {CALIB_S:.0f} s; chair "
                         f"check {'ON (' + str(len(rows)) + ' row lines)' if rows else 'off'}")
         st["readers"].add(kind)
@@ -293,8 +296,8 @@ def _seat_step(st, t, frame, sitting, unsure, models, label):
             occ_t, occ = seat.last_occupied
             since = t if since is None else since
             st["departures"] += 1
-            ab = absent[i] = dict(chain=uuid.uuid4().hex[:12], count=1, seen_t=occ_t, seen=occ,
-                                  next=t + REPEAT_S, missing=False)
+            ab = absent[i] = dict(chain=uuid.uuid4().hex[:12], count=1, seen_t=occ_t, seen=occ, first_t=t,
+                                  next=t + st["repeat_s"], missing=False)
             logger.warning(f"[chair_seat] {label}: SEAT EXIT seat {seat.seat_id} (missing {t - since:.0f} s, "
                            f"exit count 1)")
             _exit_alert(st, label, seat, boxes[i], ab, t, data)
@@ -307,15 +310,16 @@ def _seat_step(st, t, frame, sitting, unsure, models, label):
             ab = absent[i]                   # still away (and not sitting back down right now)
             if t >= ab["next"] - 0.25:
                 ab["count"] += 1
-                ab["next"] = t + REPEAT_S
+                ab["next"] = t + st["repeat_s"]
                 st["repeats"] += 1
                 logger.warning(f"[chair_seat] {label}: seat {seat.seat_id} still empty - exit count {ab['count']}")
                 _exit_alert(st, label, seat, boxes[i], ab, t, data)
-            if not ab["missing"] and t - ab["seen_t"] >= MISSING_S:
+            if not ab["missing"] and t - ab["first_t"] >= MISSING_S - 0.25:
                 ab["missing"] = True
                 st["missing"] += 1
-                logger.warning(f"[chair_seat] {label}: MISSING CANDIDATE seat {seat.seat_id} - away "
-                               f"{t - ab['seen_t']:.0f} s")
+                logger.warning(f"[chair_seat] {label}: MISSING CANDIDATE seat {seat.seat_id} - "
+                               f"{t - ab['first_t']:.0f} s since the first detection, last seen "
+                               f"{t - ab['seen_t']:.0f} s ago")
                 _missing_alert(st, label, seat, boxes[i], ab, t, data)
     return []
 
@@ -346,7 +350,8 @@ def _missing_alert(st, label, seat, box, ab, t, data):
         return
     job = dict(camera=label, seat=seat.seat_id, count=ab["count"], box=box, occupied=(_tod(ab["seen_t"]), ab["seen"]),
                empty=(_tod(t), data), labels=("LAST SEEN", "STILL EMPTY"), title_colour=(80, 80, 255),
-               title=f"MISSING CANDIDATE   camera {label}   seat {seat.seat_id}   away {_away(t - ab['seen_t'])}")
+               title=f"MISSING CANDIDATE   camera {label}   seat {seat.seat_id}   "
+                     f"{_away(t - ab['first_t'])} since first detection")
     try:
         img = EV.composite(job)
     except Exception as e:
@@ -385,6 +390,8 @@ def evaluate(result, frame, state, t, camera_id, cooldown_s, session, kind="chai
     key = _camera_key(state, camera_id)
     fr = result.get("frame")
     st = _init(state, t, key, session or "nosession", None if fr is None else fr.shape, kind)
+    if kind == "chair_seat":                # Frequent Chair Exit's Frequency (dashboard, seconds) paces the counts
+        st["repeat_s"] = float(cooldown_s) if cooldown_s and float(cooldown_s) > 0 else DEFAULT_REPEAT_S
     label = _label(state, key)
     if not result.get("damaged"):           # grey decoder-loss frame: skipped, as the prototype's readers did
         _step(st, t, result, label)
