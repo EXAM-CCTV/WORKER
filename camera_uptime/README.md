@@ -116,3 +116,21 @@ docker logs -f cctv_camera_uptime_v2      # main server: cctv_uat_camera_uptime
   substream (2).
 - **`STOP_VIDEO`:** turn it on only after testing next to detection. StopVideo targets the shared
   session plus channel, not this checker's own stream.
+
+## 15-minute slot frames (FRAME_ARCHIVE, Dec 2026)
+
+`FRAME_ARCHIVE=1` makes the service keep ONE frame per camera per slot of the shift (`FRAME_ARCHIVE_INTERVAL_S`,
+default 900) from the checks it already makes (no extra camera requests):
+`shift_frames/<exam>/<date>/<shift>/<tc_code>/<camera>/<HHMM>.jpg` (HHMM = slot start; first good frame of the
+slot wins, a blank one is kept only until a good one arrives).
+
+* Main (shard 0) writes straight into `/data/nfs/cctv_images/shift_frames`. Worker shards write to their own disk
+  and `script-server/ops/worker_frame_archive_sync.sh` (cron, every 5 min) copies them to main ONLY in the gap
+  between shifts: before each centre folder it runs `frame_archive_gate.py` (exit 0 = no shift / classification /
+  scheduled job running, +-margin) and stops at once when one starts. Rate limit `FRAME_SYNC_BWLIMIT_KB` (3000).
+  `/etc/default/cctv-frame-archive-sync` with `FRAME_SYNC_ENABLED=0` stops it. Nothing is ever deleted.
+* The continuous detections sync (`worker_image_sync.sh`) skips `shift_frames/`.
+* Camera Uptime page: thumbnail per camera + strip of the slot frames (`/camera-uptime/slot-frames`, `/slot-frame`).
+* Rollback: `/data/cctv_dev/repo_baks/frame_archive_20261219/rollback.sh` (FRAME_ARCHIVE=0, removes the cron) —
+  frames already written stay.
+* HLS (CCE) cameras are not covered here: the uptime service reaches them about once per shift.

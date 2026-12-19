@@ -41,7 +41,7 @@ while [ "$(date +%s)" -lt "$end" ]; do
   if [ "$upto" -gt "$last" ]; then
     list=$(cd "$SRC" && find . -type f -newermt "@$last" ! -newermt "@$upto" \
              ! -path './uptime_frames/*' ! -path './classification_frames/uptime/*' ! -name '*.fetch-*' \
-             ! -path './monitor_tamper_homes/*' ! -path './monitor_tamper_frames/*' ! -path './monitor_tamper_alerts/*' \
+             ! -path './monitor_tamper_homes/*' ! -path './monitor_tamper_frames/*' ! -path './monitor_tamper_alerts/*' ! -path './shift_frames/*' \
              ! -path './*_state/*' ! -path './proximity_repeat/*' ! -path './tablet_detection/registry/*' 2>/dev/null)
     # (worker-side state - tamper home spots, tracker state, tablet desk registry - is read only on the worker)
     if [ -n "$list" ]; then

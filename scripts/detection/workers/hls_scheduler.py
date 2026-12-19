@@ -54,6 +54,19 @@ from urllib.parse import urlparse
 logger = logging.getLogger(__name__)
 
 
+# Optional tuning file next to this module; its values beat the process environment, so the
+# HLS rotation can be retuned per job launch without restarting the container / poller.
+# Delete hls_rr_override.json to go back to the environment's values.
+try:
+    import json as _json
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "hls_rr_override.json")) as _f:
+        os.environ.update({str(k): str(v) for k, v in _json.load(_f).items()})
+except FileNotFoundError:
+    pass
+except Exception as _e:
+    logger.warning("[HLS RR] hls_rr_override.json ignored: %s", _e)
+
+
 def _int_env(key, default):
     try:
         return int(os.environ.get(key, default))

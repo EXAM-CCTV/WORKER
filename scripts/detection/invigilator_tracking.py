@@ -114,6 +114,9 @@ STATIC_TIME_THRESH    = 420   # Seconds — 7 min at the same spot before STATIC
 CHECK_INTERVAL_SEC    = 60    # One checkpoint per ~minute per camera, jittered ±25 % so someone
                               # pacing on a regular loop isn't sampled at the same spot every time
 MAX_CHECK_GAP_SEC     = 180   # Camera unseen longer than this → continuity unknown, drop all anchors
+# HLS cameras are visited round-robin (one 15 s slice every ~8-10 min per camera), so the 180 s limit reset the
+# ABSENT clock / STATIC anchors on every visit and the 7-min rules could never fire. HLS gets its own limit.
+HLS_MAX_CHECK_GAP_SEC = int(os.environ.get("INVIGILATOR_HLS_MAX_GAP_SEC", "1200"))
 MISS_STREAK_RESET     = 2     # Consecutive checkpoints without the same person at the spot → moved, reset
 MIN_HITS              = 3     # Checkpoints the person must have been seen at the spot
 MIN_HIT_RATIO         = 0.80  # ...and the fraction of checkpoints they were seen at
@@ -245,6 +248,7 @@ class PersonTracker:
     every checkpoint and read back on creation, so a worker restart keeps the timers.
     """
     def __init__(self, state_path=None):
+        self.max_gap = MAX_CHECK_GAP_SEC   # set per source (RTSP/HLS) by detect_invigilator_batch
         self.no_target_start = None
         self.last_frame_t = None   # time of the previous frame: tells an unseen camera from an empty room
         self.anchors = []
@@ -364,7 +368,7 @@ class PersonTracker:
 
     def _checkpoint(self, now, people):
         # Camera unseen for too long → can't vouch for continuity.
-        if self.last_check is not None and now - self.last_check > MAX_CHECK_GAP_SEC:
+        if self.last_check is not None and now - self.last_check > self.max_gap:
             self.anchors = []
         self.last_check = now
         self.next_check = now + CHECK_INTERVAL_SEC * random.uniform(0.75, 1.25)
@@ -473,7 +477,7 @@ class PersonTracker:
         person in this frame, so the caller can highlight only that subject.
         """
         now = time.time()
-        if self.last_frame_t is not None and now - self.last_frame_t > MAX_CHECK_GAP_SEC:
+        if self.last_frame_t is not None and now - self.last_frame_t > self.max_gap:
             self.no_target_start = None        # camera unseen: we do not know the room was empty meanwhile
         self.last_frame_t = now
 
@@ -700,6 +704,7 @@ def detect_invigilator_batch(items, results=None):
             if key not in trackers:
                 trackers[key] = _new_tracker(key)
             tracker = trackers[key]
+        tracker.max_gap = HLS_MAX_CHECK_GAP_SEC if str(item.get('source_type', 'RTSP')).upper() == 'HLS' else MAX_CHECK_GAP_SEC
 
         absent, static_violation, static_feet = tracker.update(person_boxes, frame, extra_boxes, soft_boxes)
         static_feet = posture_gate(static_feet, list(person_boxes) + list(extra_boxes), item.get('posture'))
