@@ -335,7 +335,7 @@ def _exit_alert(st, label, seat, box, ab, t, data):
         return
     job = dict(camera=label, seat=seat.seat_id, count=ab["count"], box=box, occupied=(_tod(ab["seen_t"]), ab["seen"]),
                empty=(_tod(t), data),
-               title=f"camera {label}   seat {seat.seat_id}   exit count {ab['count']}   away {_away(t - ab['seen_t'])}")
+               title=f"camera {label}   seat {seat.seat_id}   exit count {ab['count']}")   # the one count (violation_count)
     try:
         img = EV.composite(job)
     except Exception as e:
