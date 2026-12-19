@@ -178,7 +178,7 @@ class _VisitStop:
 
 
 def run_hls_cameras(configs, stop_event, camera_fn, *, label="HLS",
-                    extra_args=(), state_factory=None):
+                    extra_args=(), state_factory=None, force_persistent=False):
     """Drive HLS capture for **every** camera in ``configs``.
 
     camera_fn signature: ``camera_fn(cfg, stop_event, *extra_args, state=<dict>)``
@@ -186,6 +186,9 @@ def run_hls_cameras(configs, stop_event, camera_fn, *, label="HLS",
     the worker builds its own, exactly as before).
 
     Blocks until ``stop_event`` is set (shift end).
+
+    ``force_persistent``: hold every camera open whatever the pool size (Dec 2026: analytics timed in seconds,
+    e.g. chair_seat, cannot work on round-robin visits; see master_pipeline.HLS_HOLD_OPEN_SCRIPTS).
     """
     configs = list(configs or [])
     if not configs:
@@ -195,7 +198,7 @@ def run_hls_cameras(configs, stop_event, camera_fn, *, label="HLS",
     make_state = state_factory or (lambda: {"last_save": 0})
 
     # -- fits in the pool (or RR disabled): legacy persistent one-thread-per-camera ----
-    if not HLS_RR_ENABLED or len(configs) <= pool:
+    if force_persistent or not HLS_RR_ENABLED or len(configs) <= pool:
         logger.info("[%s] %d HLS cameras, persistent capture (pool=%d)",
                     label, len(configs), pool)
         with ThreadPoolExecutor(max_workers=min(pool, len(configs))) as executor:

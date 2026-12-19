@@ -96,9 +96,36 @@ def _label(state, key):
     return f"{rt.get('tc_code') or ''} {rt.get('device_id') or ''} ch{rt.get('camera_no')}".strip() or str(key)
 
 
-def _rows_for(key, camera_no=None):
+def _scaled(rows, data, frame_shape):
+    """Row lines drawn on a frame of data["width"] x data["height"] -> this camera's frames, which can come at another
+    size: the HLS reader (tcs_hls_utils ffmpeg pipe) fits every stream inside 1280x720 and pads the rest (a 640x480
+    camera becomes 960x720 with black bars left and right). Same mapping: scale to fit, then centre. No size in the
+    file: the lines are used as drawn."""
+    w0, h0 = data.get("width"), data.get("height")
+    if not w0 or not h0 or frame_shape is None:
+        return rows
+    H, W = frame_shape[0], frame_shape[1]
+    k = min(W / float(w0), H / float(h0))
+    ox, oy = (W - w0 * k) / 2.0, (H - h0 * k) / 2.0
+    if abs(k - 1) < 1e-6 and abs(ox) < 1e-6 and abs(oy) < 1e-6:
+        return rows
+    kx = ky = k
+    out = []
+    for r in rows:
+        r = dict(r)
+        for k in ("p1", "p2"):
+            if k in r:
+                r[k] = [int(round(r[k][0] * kx + ox)), int(round(r[k][1] * ky + oy))]   # ints: cv2 drawing needs them
+        if "points" in r:
+            r["points"] = [[int(round(x * kx + ox)), int(round(y * ky + oy))] for x, y in r["points"]]
+        out.append(r)
+    return out
+
+
+def _rows_for(key, camera_no=None, frame_shape=None):
     """Row lines of this camera, or None (no chair check on it). Looked up as <camera key>.json, then as
-    <camera no>.json (HLS: the channel code)."""
+    <camera no>.json (HLS: the channel code). Optional "width"/"height" in the file: the frame size the lines
+    were drawn on; they are then scaled to frame_shape."""
     if not CHAIR_ON:
         return None
     names = [_safe(key)] + ([_safe(camera_no)] if camera_no not in (None, "") and str(camera_no) != str(key) else [])
@@ -107,18 +134,19 @@ def _rows_for(key, camera_no=None):
         try:
             if os.path.exists(path):
                 with open(path) as f:
-                    rows = (json.load(f) or {}).get("rows") or []
-                return rows or None
+                    data = json.load(f) or {}
+                rows = data.get("rows") or []
+                return _scaled(rows, data, frame_shape) or None
         except Exception as e:
             logger.error(f"[chair_seat] cannot read the row lines {path}: {e}")
     return None
 
 
-def _init(state, t, key, session):
+def _init(state, t, key, session, frame_shape=None):
     st = state.get("chair_seat")
     if st is not None and st.get("session") == session:
         return st
-    rows = _rows_for(key, (state.get("report_to") or {}).get("camera_no"))
+    rows = _rows_for(key, (state.get("report_to") or {}).get("camera_no"), frame_shape)
     st = state["chair_seat"] = dict(
         session=session, key=key, t0=t, phase="calibrate", cal_boxes=[], cal_frame=None, cal_due=t,
         seats=[], boxes=[], cfg=[], refs={}, holding=set(), last_t=None, gaps=0, frames=0, departures=0, held=0,
@@ -255,7 +283,8 @@ def evaluate(result, frame, state, t, camera_id, cooldown_s, session):
     if not result or frame is None:
         return []
     key = _camera_key(state, camera_id)
-    st = _init(state, t, key, session or "nosession")
+    fr = result.get("frame")
+    st = _init(state, t, key, session or "nosession", None if fr is None else fr.shape)
     label = _label(state, key)
     if result.get("damaged"):               # grey decoder-loss frame: skipped, as the prototype's readers did
         _set_due(key, t + 0.5)

@@ -272,6 +272,13 @@ TABLET_PROCS  = max(int(os.environ.get("TABLET_PROCS", "1")), 1)
 # frame every CHAIR_SEAT_STEP_S and chair_seat_det.wants() keeps the ones it needs (a seat sample every 2 s, a chair
 # sample every 5 s). Elsewhere it runs in the main unified worker on the continuous feed (CONTINUOUS_SCRIPTS).
 CHAIR_SEAT_STEP_S = float(os.environ.get("CHAIR_SEAT_STEP_S", "1"))
+# HLS jobs: above HLS_RR_POOL_SIZE cameras the capture rotates (open, burst, release), leaving each camera unseen
+# for minutes; analytics listed here time their rules in seconds, so a job that has one holds its cameras open.
+HLS_HOLD_OPEN_SCRIPTS = {s.strip() for s in os.environ.get("HLS_HOLD_OPEN_SCRIPTS", "chair_seat").split(",") if s.strip()}
+
+
+def _hls_hold_open(cfgs):
+    return any(set(c.get("enabled_scripts") or ()) & HLS_HOLD_OPEN_SCRIPTS for c in cfgs)
 CHAIR_SEAT_PROCS  = max(int(os.environ.get("CHAIR_SEAT_PROCS", "1")), 1)
 
 # ── Shift session (branch new_architectured_stream, docs/SHARED_STREAM_SESSION_PLAN.md) ──
@@ -2973,11 +2980,13 @@ def _hls_capture_supervisor(configs, reload_fn, stop_event, unified_queue, side_
         return {_cam_key(c): (tuple(sorted(c["enabled_scripts"])), tuple(sorted(c["side_scripts"]))) for c in cfgs}
 
     def start(cfgs):
-        persistent = (not HLS_RR_ENABLED) or len(cfgs) <= HLS_RR_POOL_SIZE
+        hold = _hls_hold_open(cfgs)
+        persistent = hold or (not HLS_RR_ENABLED) or len(cfgs) <= HLS_RR_POOL_SIZE
         fn = _hls_unified_persistent if persistent else _hls_unified_capture
         run_stop = threading.Event()
         t = threading.Thread(target=run_hls_cameras, args=(cfgs, run_stop, fn),
-                             kwargs={"label": label, "extra_args": (unified_queue, side_queues)}, daemon=True)
+                             kwargs={"label": label, "extra_args": (unified_queue, side_queues),
+                                     "force_persistent": hold}, daemon=True)
         t.start()
         return run_stop, t
 
@@ -3115,7 +3124,8 @@ def run_hls_pipeline(camera_group, reload_fn=None, job_scripts=None):
         from workers.hls_scheduler import run_hls_cameras, HLS_RR_POOL_SIZE, HLS_RR_ENABLED
         # The scheduler holds streams open when every camera fits the pool. Use
         # the persistent capture there and the burst capture when it rotates.
-        persistent = (not HLS_RR_ENABLED) or len(unified_configs) <= HLS_RR_POOL_SIZE
+        hold_open = _hls_hold_open(unified_configs)
+        persistent = hold_open or (not HLS_RR_ENABLED) or len(unified_configs) <= HLS_RR_POOL_SIZE
         capture_fn = _hls_unified_persistent if persistent else _hls_unified_capture
         logger.info("HLS UNIFIED capture mode: %s", "PERSISTENT (streams held open)"
                     if persistent else "ROUND-ROBIN (open/burst/release)")
@@ -3132,7 +3142,8 @@ def run_hls_pipeline(camera_group, reload_fn=None, job_scripts=None):
             t = threading.Thread(
                 target=run_hls_cameras,
                 args=(unified_configs, stop_event, capture_fn),
-                kwargs={"label": "UnifiedHLS", "extra_args": (unified_queue, side_queues)},
+                kwargs={"label": "UnifiedHLS", "extra_args": (unified_queue, side_queues),
+                        "force_persistent": hold_open},
                 daemon=True,
             )
         t.start()
