@@ -2600,6 +2600,12 @@ HLS_PERSIST_PUSH_INTERVAL = float(os.environ.get("HLS_PERSIST_PUSH_INTERVAL", "3
 HLS_PERSIST_RECONNECT_BACKOFF = float(os.environ.get("HLS_PERSIST_RECONNECT_BACKOFF", "10.0"))
 
 
+try:                                           # HLS 15-minute frame archive (frame_archive.py)
+    from frame_archive import archive_frame as _frame_archive
+except Exception:                              # missing/old copy: detection runs as before
+    _frame_archive = None
+
+
 def _hls_push(packet, cfg, unified_queue, side_queues, timeout):
     """Send one captured HLS frame to the unified worker (if the camera has model
     analytics) and to the per-script worker of each of its classical-CV analytics
@@ -2849,6 +2855,8 @@ def _hls_unified_capture(cfg, stop_event, unified_queue, side_queues=None, state
             if not ok or frame is None:
                 break
             frames_read += 1
+            if _frame_archive is not None:
+                _frame_archive(cfg, frame)        # 15-min slot frame for the archive (never raises)
             # Consecutive decoded frames are near-identical; space the burst out
             # so the analytics see genuinely different moments.
             if frames_read % max(1, HLS_UNIFIED_SAMPLE_EVERY) != 0:

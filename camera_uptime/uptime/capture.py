@@ -154,6 +154,24 @@ def frame_rel_path(exam_id: int, exam_date, shift_id: int, camera_key: str) -> s
     return f"{exam_id}/{exam_date}/{shift_id}/{slug}_{digest}.jpg"
 
 
+def archive_slot(shift_start: str, exam_date, now, interval_s: int = 900) -> tuple[int, str]:
+    """Slot of `now` inside the shift: (index, "HHMM" of the slot start). Slots count from the shift start;
+    a check before the start (start hold edge cases) falls in slot 0."""
+    from datetime import datetime, timedelta
+
+    parts = [int(x) for x in str(shift_start).split(":")[:3]] + [0, 0]
+    start = datetime.combine(exam_date, datetime.min.time()) + timedelta(hours=parts[0], minutes=parts[1], seconds=parts[2])
+    n = now.replace(tzinfo=None) if getattr(now, "tzinfo", None) else now
+    idx = max(0, int((n - start).total_seconds() // interval_s))
+    return idx, (start + timedelta(seconds=idx * interval_s)).strftime("%H%M")
+
+
+def archive_rel_path(exam_id: int, exam_date, shift_id: int, tc_code, camera_key: str, hhmm: str) -> str:
+    slug = _SAFE.sub("_", camera_key)[:80].strip("_") or "camera"
+    tc = _SAFE.sub("_", str(tc_code or "no_tc"))[:40].strip("_") or "no_tc"
+    return f"{exam_id}/{exam_date}/{shift_id}/{tc}/{slug}/{hhmm}.jpg"
+
+
 def save_frame(root: str, rel: str, jpeg: bytes) -> bool:
     """Write atomically (temp + rename) so the admin page never reads a half-written file."""
     path = Path(root) / rel

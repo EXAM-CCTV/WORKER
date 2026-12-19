@@ -17,7 +17,7 @@ from zoneinfo import ZoneInfo
 from . import promote, runs
 from .api import start_api
 from .camview import Camview, TokenClient
-from .capture import Ffmpeg, frame_rel_path, save_frame
+from .capture import Ffmpeg, archive_rel_path, archive_slot, frame_rel_path, save_frame
 from .checker import Checker, CheckResult
 from .db import Database
 from .hls import HlsClient, TokenBucket
@@ -77,6 +77,9 @@ class Service:
         # Dec 2026: camera key -> time of its last promote (see _promote_due)
         self._last_promote: dict[str, float] = {}
         self._last_promote_lock = threading.Lock()
+        # (run_id, camera key, slot) -> 1 blank frame saved / 2 good frame saved (FRAME_ARCHIVE)
+        self._archived: dict[tuple, int] = {}
+        self._archived_lock = threading.Lock()
         self._record_backlog = 0
         self._backlog_lock = threading.Lock()
         self.started_at = now_ist()
@@ -371,6 +374,30 @@ class Service:
             with self._backlog_lock:
                 self._record_backlog -= 1
 
+    def _archive(self, rs: RunState, cam: Camera, tc_code, started: datetime, res: CheckResult) -> None:
+        """FRAME_ARCHIVE: keep the first good frame of every slot of the shift (a blank one only until a
+        good one comes). Never raises: archiving must not disturb a check."""
+        try:
+            idx, hhmm = archive_slot(rs.w.shift_start, rs.w.exam_date, started, self.s.archive_interval_s)
+            key = (rs.run_id, cam.key, idx)
+            blank = bool(res.frame_blank)
+            with self._archived_lock:
+                prev = self._archived.get(key, 0)
+                if prev == 2 or (prev == 1 and blank):
+                    return
+                if len(self._archived) > 400000:
+                    self._archived.clear()
+                self._archived[key] = 1 if blank else 2
+            rel = archive_rel_path(rs.w.exam_id, rs.w.exam_date, rs.w.shift_id, tc_code, cam.key, hhmm)
+            if not save_frame(self.s.archive_root, rel, res.jpeg):
+                with self._archived_lock:
+                    if prev:
+                        self._archived[key] = prev
+                    else:
+                        self._archived.pop(key, None)
+        except Exception:
+            log.exception("frame archive of %s failed", cam.key)
+
     def _promote_due(self, key: str) -> bool:
         """Dec 2026: each promote writes a second JPEG (classification_frames) and a DB update. On the
         remote workers those writes cross the ~200 Mbit/s VM link and queued ~50 min behind in a shift,
@@ -401,6 +428,8 @@ class Service:
                 rel = frame_rel_path(rs.w.exam_id, rs.w.exam_date, rs.w.shift_id, cam.key)
                 if save_frame(self.s.frames_root, rel, res.jpeg):
                     frame_path = rel
+                if self.s.archive_frames:
+                    self._archive(rs, cam, m.tc_code, started, res)
             if (res.result == UP and res.jpeg and self.s.promote_to_cameras and cam.link_type == "RTSP"
                     and m.camera_row_id and self._promote_due(f"{rs.run_id}|{cam.key}")):
                 self._promote(rs, m.camera_row_id, cam, res.jpeg)

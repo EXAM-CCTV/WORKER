@@ -46,11 +46,15 @@ from scripts.detection.backend.pipeline_manager import (
 DETECTION_SCAN_INTERVAL_SECONDS = 3
 # Periodically fall back to a FULL rescan so deletions / anything the
 # incremental pass missed are reconciled into the snapshot + date index.
-DETECTION_FULL_RESCAN_SECONDS = 300
+# 16 Dec 2026: this ran every 300 s INSIDE the watch loop; with ~1.8M files and main's RAM full it took
+# ~5 min, during which no live alert was sent and the list did not update. Now once a night, in its own task.
+DETECTION_FULL_RESCAN_HOUR = int(os.getenv("DETECTION_FULL_RESCAN_HOUR", "3"))
 # Look-back overlap (s) applied to the incremental mtime cutoff so we never miss
 # a file because of clock skew or NFS attribute-cache lag. The snapshot diff
 # (new = recent − known) prevents the overlap from re-emitting anything.
 DETECTION_SCAN_MTIME_OVERLAP = 30
+# These folders hold 300-500k files in one directory (2-20 s to read): each gets its own watch loop.
+DETECTION_BIG_TYPES = ("entry_exit", "crowd_five")
 known_detection_files = {}
 # Secondary index: type_key → date_str → Set[tagged_path]
 # Allows O(k) date-filtered lookups instead of O(N) full scans.
@@ -716,7 +720,7 @@ def list_detection_files() -> dict:
     return snapshot
 
 
-def _iter_recent_detection_files(type_key: str, folder: Path, since_ts: float):
+def _iter_recent_detection_files(type_key: str, folder: Path, since_ts: float, known=frozenset(), tag: str = ""):
     """Yield image files under `folder` modified at/after `since_ts`.
 
     Incremental analog of _iter_detection_files. We still descend every
@@ -729,6 +733,7 @@ def _iter_recent_detection_files(type_key: str, folder: Path, since_ts: float):
     if not folder.exists():
         return
     stack = [str(folder)]
+    root_len = len(str(folder)) + 1
     while stack:
         d = stack.pop()
         try:
@@ -753,6 +758,10 @@ def _iter_recent_detection_files(type_key: str, folder: Path, since_ts: float):
                         # Invigilator: skip periodic /annotated snapshots (event images only).
                         if type_key == "invigilator" and "annotated" in entry.path.lower().split(os.sep):
                             continue
+                        # Already listed: skip the stat. Alert folders are flat and hold up to ~500k files, so
+                        # statting all of them on every pass was most of the scan's cost.
+                        if known and (tag + entry.path[root_len:]) in known:
+                            continue
                         if entry.stat().st_mtime >= since_ts:
                             yield Path(entry.path)
                     except OSError:
@@ -761,20 +770,23 @@ def _iter_recent_detection_files(type_key: str, folder: Path, since_ts: float):
             continue
 
 
-def scan_recent_detection_files(since_ts: float) -> dict:
+def scan_recent_detection_files(since_ts: float, known: Optional[dict] = None, type_keys=None) -> dict:
     """Incremental scan: like list_detection_files but only files newer than
     since_ts (per type, both HLS + RTSP roots). Returns the same tagged-path
     shape so the watch loop can diff it against the running snapshot."""
     snapshot = {}
     for type_key, folder_name in DETECTION_FOLDERS.items():
+        if type_keys is not None and type_key not in type_keys:
+            continue
         files = set()
+        have = (known or {}).get(type_key, frozenset())
         hls_folder = RESULTS_DIR / folder_name
         if hls_folder.exists():
-            for f in _iter_recent_detection_files(type_key, hls_folder, since_ts):
+            for f in _iter_recent_detection_files(type_key, hls_folder, since_ts, have, "hls:"):
                 files.add("hls:" + str(f.relative_to(hls_folder).as_posix()))
         rtsp_folder = RTSP_RESULTS_DIR / folder_name
         if rtsp_folder.exists():
-            for f in _iter_recent_detection_files(type_key, rtsp_folder, since_ts):
+            for f in _iter_recent_detection_files(type_key, rtsp_folder, since_ts, have, "rtsp:"):
                 files.add("rtsp:" + str(f.relative_to(rtsp_folder).as_posix()))
         snapshot[type_key] = files
     return snapshot
@@ -806,66 +818,56 @@ def _tagged_detection_matches(tagged_path: str, date: Optional[str] = None) -> b
     return _basic_detection_matches(relative_path, date=date)
 
 
-async def detection_watch_loop():
+async def detection_watch_loop(type_keys=None, since: Optional[float] = None):
     global known_detection_files, known_detection_by_date
 
-    # Wall-clock cutoff for the next incremental scan, and a monotonic marker for
-    # when the last FULL reconcile ran. The startup snapshot (built in lifespan)
-    # is already complete, so the first incremental pass only needs to look back
-    # a little before "now".
-    last_scan_wall = time.time()
-    last_full_rescan = time.monotonic()
+    # Wall-clock START of the last scan; at first, of the startup listing (it takes a minute or more, and
+    # files landing meanwhile must not be missed).
+    last_scan_wall = since or time.time()
 
     while True:
         await asyncio.sleep(DETECTION_SCAN_INTERVAL_SECONDS)
         try:
-            do_full = (time.monotonic() - last_full_rescan) >= DETECTION_FULL_RESCAN_SECONDS
-
-            # ── Decide per-type NEW files, and the snapshot/date-index to publish.
-            # Both branches build FRESH dict/set objects (copy-on-write) and rebind
-            # the globals only at the end, so the REST handlers — which take a
-            # stable reference and iterate — never see a set mutate underneath them.
-            if do_full:
-                # Full rescan: re-walk everything (reconciles deletions too).
-                new_known = await asyncio.to_thread(list_detection_files)
-                per_type_new = {
-                    tk: cur - known_detection_files.get(tk, set())
-                    for tk, cur in new_known.items()
-                }
-                new_date_index = _build_date_index(new_known)
-                last_full_rescan = time.monotonic()
-            else:
+            # Build FRESH dict/set objects (copy-on-write) and rebind the globals at once, so the REST
+            # handlers - which take a stable reference and iterate - never see a set mutate under them.
+            if True:
+                scan_started = time.time()
                 # Incremental: only files modified since the last scan (minus an
                 # overlap), pruned by directory mtime. O(dirs + new files).
                 cutoff = last_scan_wall - DETECTION_SCAN_MTIME_OVERLAP
-                recent = await asyncio.to_thread(scan_recent_detection_files, cutoff)
-                new_known = dict(known_detection_files)
-                new_date_index = dict(known_detection_by_date)
-                per_type_new = {}
-                for type_key, recent_files in recent.items():
-                    previous = new_known.get(type_key, set())
-                    fresh = recent_files - previous
-                    per_type_new[type_key] = fresh
-                    if not fresh:
-                        continue
-                    new_known[type_key] = previous | fresh          # new set (COW)
-                    date_map = dict(new_date_index.get(type_key, {}))
-                    for tagged_path in fresh:
-                        try:
-                            _, relative_path = tagged_path.split(":", 1)
-                        except ValueError:
-                            continue
-                        d = _basic_detection_meta(relative_path).get("date")
-                        if d:
-                            date_map[d] = date_map.get(d, set()) | {tagged_path}
-                    new_date_index[type_key] = date_map
+                recent = await asyncio.to_thread(scan_recent_detection_files, cutoff, known_detection_files, type_keys)
+                per_type_new = {tk: files - known_detection_files.get(tk, set()) for tk, files in recent.items()}
 
-            last_scan_wall = time.time()
+            # From the START of the scan: files landing while it ran are picked up by the next one.
+            last_scan_wall = scan_started
+
+            # Publish first, so the list shows new files even while a big batch is still being emitted.
+            # Only this loop's types, added to the CURRENT lists: other loops / the nightly rescan may
+            # have published since this scan began (no await here, so nothing slips in between).
+            files_now, dates_now = dict(known_detection_files), dict(known_detection_by_date)
+            for tk, fresh in per_type_new.items():
+                if not fresh:
+                    continue
+                files_now[tk] = files_now.get(tk, set()) | fresh
+                by_day, day_map = {}, dict(dates_now.get(tk, {}))
+                for tagged_path in fresh:
+                    d = _basic_detection_meta(tagged_path.split(":", 1)[-1]).get("date")
+                    if d:
+                        by_day.setdefault(d, set()).add(tagged_path)
+                for d, paths in by_day.items():
+                    day_map[d] = day_map.get(d, set()) | paths
+                dates_now[tk] = day_map
+            known_detection_files, known_detection_by_date = files_now, dates_now
 
             # ── Emit new files. One shared DB connection per cycle for enrichment
             # (was one open+close PER file — the per-cycle latency killer).
             total_new = sum(len(v) for v in per_type_new.values())
-            conn = await asyncio.to_thread(_get_connection) if total_new else None
+            conn = None
+            if total_new:
+                try:
+                    conn = await asyncio.to_thread(_get_connection)
+                except Exception as exc:      # still emit, without the DB extras
+                    logger.warning(f"Live detections: no DB connection for enrichment: {exc}")
             try:
                 for type_key, new_files in per_type_new.items():
                     if not new_files:
@@ -917,11 +919,6 @@ async def detection_watch_loop():
                     except Exception:
                         pass
 
-            # Publish the new snapshot + date index atomically (readers see the
-            # complete old or complete new structures, never a half-updated one).
-            known_detection_files = new_known
-            known_detection_by_date = new_date_index
-
             # Today count via date index (O(today), not O(N)). Skipped detections
             # are counted too, matching /detections, which lists every detection.
             today_iso = datetime.now().date().isoformat()
@@ -934,6 +931,48 @@ async def detection_watch_loop():
             raise
         except Exception as exc:
             logger.error(f"Detection watch loop failed: {exc}")
+
+
+def _seconds_to_full_rescan() -> float:
+    now = datetime.now()
+    nxt = now.replace(hour=DETECTION_FULL_RESCAN_HOUR % 24, minute=0, second=0, microsecond=0)
+    if nxt <= now:
+        nxt += timedelta(days=1)
+    return (nxt - now).total_seconds()
+
+
+async def detection_reconcile_loop():
+    """Once a night: re-walk every alert folder, drop deleted files from the list and add any the
+    incremental scan missed. Separate from the watch loop, so live alerts never wait for it."""
+    global known_detection_files, known_detection_by_date
+    while True:
+        await asyncio.sleep(_seconds_to_full_rescan())
+        try:
+            t0 = time.time()
+            before = known_detection_files
+            disk = await asyncio.to_thread(list_detection_files)
+            gone = {k: before.get(k, set()) - v for k, v in disk.items()}
+            base = known_detection_files
+            merged = await asyncio.to_thread(
+                lambda: {k: (base.get(k, set()) | v) - gone[k] for k, v in disk.items()})
+            index = await asyncio.to_thread(_build_date_index, merged)
+            # Files the watch loop listed while we merged (no await from here on, so nothing can slip in;
+            # an unchanged type keeps the same set object).
+            for k, cur in known_detection_files.items():
+                if cur is base.get(k):
+                    continue
+                for tagged in cur - base.get(k, set()):
+                    merged.setdefault(k, set()).add(tagged)
+                    d = _basic_detection_meta(tagged.split(":", 1)[-1]).get("date")
+                    if d:
+                        index.setdefault(k, {}).setdefault(d, set()).add(tagged)
+            known_detection_files, known_detection_by_date = merged, index
+            logger.info(f"[detections] nightly full rescan: {sum(map(len, merged.values()))} files, "
+                        f"{sum(map(len, gone.values()))} removed, {time.time() - t0:.0f}s")
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.error(f"Nightly detection rescan failed: {exc}")
 
 
 sio = socketio.AsyncServer(async_mode="asgi", cors_allowed_origins="*")
@@ -965,6 +1004,7 @@ async def lifespan(app: FastAPI):
     await asyncio.to_thread(_init_camera_index)
     asyncio.create_task(_camera_index_refresher())
     # Run initial file scan in thread — 90k files takes ~0.5s synchronously.
+    list_started = time.time()
     known_detection_files = await asyncio.to_thread(list_detection_files)
     known_detection_by_date = _build_date_index(known_detection_files)
 
@@ -988,7 +1028,9 @@ async def lifespan(app: FastAPI):
             log_manager.cleanup_old_logs(30)
             
     cleanup_task = asyncio.create_task(cleanup_loop())
-    detection_task = asyncio.create_task(detection_watch_loop())
+    detection_tasks = [asyncio.create_task(detection_watch_loop(keys, list_started)) for keys in
+                       [{k} for k in DETECTION_BIG_TYPES] + [set(DETECTION_FOLDERS) - set(DETECTION_BIG_TYPES)]]
+    reconcile_task = asyncio.create_task(detection_reconcile_loop())
     logger.info("Script execution server started successfully")
     
     yield
@@ -997,7 +1039,9 @@ async def lifespan(app: FastAPI):
     logger.info("Shutting down...")
     await poller_service.stop()
     cleanup_task.cancel()
-    detection_task.cancel()
+    for _t in detection_tasks:
+        _t.cancel()
+    reconcile_task.cancel()
 
 # app = FastAPI(lifespan=lifespan)
 app = FastAPI(

@@ -114,6 +114,12 @@ class Settings:
     classification_frames_root: str = "/data/nfs/cctv_images/classification_frames"
     # Dec 2026: re-promote the same camera at most this often (0 = every UP check)
     promote_min_interval_s: float = 600.0
+    # Dec 2026: FRAME_ARCHIVE=1 keeps one frame per camera per FRAME_ARCHIVE_INTERVAL_S slot of the shift
+    # (shift_frames/<exam>/<date>/<shift>/<tc>/<camera>/<HHMM>.jpg) from the checks it already makes.
+    # 0 = off (rollback). Workers sync the folder to main only between shifts (see docs).
+    archive_frames: bool = False
+    archive_interval_s: int = 900
+    archive_root: str = "/data/nfs/cctv_images/shift_frames"
 
     # Ops
     http_host: str = "127.0.0.1"
@@ -183,6 +189,9 @@ def load(env_file: str | os.PathLike | None = None) -> Settings:
         promote_to_cameras=_bool("PROMOTE_TO_CAMERAS", True),
         classification_frames_root=_str("CLASSIFICATION_FRAMES_ROOT", "/data/nfs/cctv_images/classification_frames"),
         promote_min_interval_s=_float("PROMOTE_MIN_INTERVAL_S", 600.0),
+        archive_frames=_bool("FRAME_ARCHIVE", False),
+        archive_interval_s=max(60, _int("FRAME_ARCHIVE_INTERVAL_S", 900)),
+        archive_root=_str("FRAME_ARCHIVE_ROOT", "/data/nfs/cctv_images/shift_frames"),
         shard_index=shard_index,
         shard_count=shard_count,
         worker_id=_first("UPTIME_WORKER_ID", "WORKER_NAME", "WORKER_ID"),

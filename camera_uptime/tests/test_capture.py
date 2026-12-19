@@ -113,3 +113,39 @@ def test_rtsp_timeout_option_follows_ffmpeg_version(monkeypatch):
     assert capture.rtsp_timeout_option() == "-timeout"
     monkeypatch.setattr(capture.subprocess, "run", fake("n7.0"))
     assert capture.rtsp_timeout_option() == "-timeout"
+
+
+def test_archive_slot_and_path():
+    from datetime import date, datetime
+    from uptime.capture import archive_rel_path, archive_slot
+
+    d = date(2026, 12, 19)
+    assert archive_slot("17:00:00", d, datetime(2026, 12, 19, 17, 5), 900) == (0, "1700")
+    assert archive_slot("17:00:00", d, datetime(2026, 12, 19, 17, 29, 59), 900) == (1, "1715")
+    assert archive_slot("17:00:00", d, datetime(2026, 12, 19, 18, 0), 900) == (4, "1800")
+    assert archive_slot("9:00:00", d, datetime(2026, 12, 19, 8, 59), 900) == (0, "0900")
+    assert archive_rel_path(54, d, 191, "50737", "rtsp_d15.camview.io_1000048_13", "1715") == \
+        "54/2026-12-19/191/50737/rtsp_d15.camview.io_1000048_13/1715.jpg"
+    assert archive_rel_path(54, d, 191, None, "a/b", "1700").startswith("54/2026-12-19/191/no_tc/a_b/")
+
+
+def test_service_archive_one_good_frame_per_slot(tmp_path):
+    import threading
+    from datetime import date, datetime
+    from types import SimpleNamespace as NS
+    from uptime.service import Service
+
+    me = NS(s=NS(archive_interval_s=900, archive_root=str(tmp_path)), _archived={}, _archived_lock=threading.Lock())
+    rs = NS(run_id=7, w=NS(shift_start="17:00:00", exam_date=date(2026, 12, 19), exam_id=54, shift_id=191))
+    cam = NS(key="rtsp_d1_1_2")
+    t = lambda m, s=0: datetime(2026, 12, 19, 17, m, s)
+    arc = lambda blank, jpg, when: Service._archive(me, rs, cam, "5001", when, NS(frame_blank=blank, jpeg=jpg))
+    arc(True, b"blank", t(1))      # blank first: kept for now
+    f = tmp_path / "54/2026-12-19/191/5001/rtsp_d1_1_2/1700.jpg"
+    assert f.read_bytes() == b"blank"
+    arc(False, b"good1", t(2))     # a good one replaces the blank
+    assert f.read_bytes() == b"good1"
+    arc(False, b"good2", t(3))     # first good frame of the slot wins
+    assert f.read_bytes() == b"good1"
+    arc(False, b"next", t(16))     # next slot
+    assert (tmp_path / "54/2026-12-19/191/5001/rtsp_d1_1_2/1715.jpg").read_bytes() == b"next"
