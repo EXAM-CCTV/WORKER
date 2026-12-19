@@ -497,8 +497,9 @@ class ScriptRunner:
         "phone_tablet",
         "proximity_cubicle",
         "tablet",
-        # Dec 2026: Chair-Seat (seat exit + chair rolled out)
+        # Dec 2026: Frequent Chair Exit (chair_seat) and Missing Candidate (same seat tracker)
         "chair_seat",
+        "missing_candidate",
     }
 
     # Script codes that are classification/vision passes (one-shot per worker

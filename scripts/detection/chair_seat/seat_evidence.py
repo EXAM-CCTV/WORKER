@@ -31,7 +31,8 @@ def zoom(img, box, colour, width, height, pad=0.55):
 def composite(job):
     top, bottom = [], []
     x1, y1, x2, y2 = job["box"]
-    for key, label, colour in (("occupied", "OCCUPIED", (0, 160, 0)), ("empty", "EMPTY", (0, 0, 220))):
+    labels = job.get("labels") or ("OCCUPIED", "EMPTY")      # integration: other labels for the missing-candidate alert
+    for key, label, colour in (("occupied", labels[0], (0, 160, 0)), ("empty", labels[1], (0, 0, 220))):
         t, data = job[key]
         img = cv2.imdecode(data, cv2.IMREAD_COLOR)
         full = img.copy()
@@ -51,8 +52,8 @@ def composite(job):
     top = [cv2.copyMakeBorder(p, 0, h - p.shape[0], 0, 0, cv2.BORDER_CONSTANT) for p in top]
     body = np.vstack([np.hstack(top), np.hstack(bottom)])
     bar = np.zeros((70, body.shape[1], 3), np.uint8)
-    cv2.putText(bar, f"camera {job['camera']}   seat {job['seat']}   departure count {job['count']}",
-                (14, 48), cv2.FONT_HERSHEY_SIMPLEX, 1.4, (255, 255, 255), 3)
+    title = job.get("title") or f"camera {job['camera']}   seat {job['seat']}   departure count {job['count']}"
+    cv2.putText(bar, title, (14, 48), cv2.FONT_HERSHEY_SIMPLEX, 1.4, job.get("title_colour") or (255, 255, 255), 3)
     return np.vstack([bar, body])
 
 

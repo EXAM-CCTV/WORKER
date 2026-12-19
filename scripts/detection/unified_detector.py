@@ -126,7 +126,7 @@ def model_for(script):
         return "proximity_cubicle"
     if script == "tablet":
         return "tablet"
-    if script == "chair_seat":                        # Dec 2026: Chair-Seat (posture + chairs + persons)
+    if script in ("chair_seat", "missing_candidate"):  # Dec 2026: seat analytics (posture + persons [+ chairs])
         return "chair_seat"
     if script == "monitor_tamper":
         return "person_monitor_rfdetr" if MONITOR_MODEL == "rfdetr" else "person_monitor_yolo26m"
@@ -182,7 +182,8 @@ _COOLDOWN_DEFAULTS = {
     "phone_tablet": 90,
     "proximity_cubicle": 120,
     "tablet":     0,      # one alert per missing desk tablet, at the check
-    "chair_seat": 0,      # one alert per seat exit / chair roll-out; the module decides itself
+    "chair_seat": 0,      # Frequent Chair Exit: the module decides itself (count every 30 s while away)
+    "missing_candidate": 0,   # Missing Candidate: one alert per absence of 5 min; the module decides itself
     "strongroom": 180,
     "qp_box":     240,
     "blind_spot": 180,
@@ -560,6 +561,9 @@ STATEFUL_SPEC = {
     # Dec 2026: Chair-Seat - a candidate leaving the seat (seat_exit) and a seated candidate's chair rolled out of its
     # place (chair_moved, cameras with row lines only), chair_seat_det.py.
     "chair_seat": ("chair_seat_det", "chair_seat_detection"),
+    # 19 Dec 2026: Frequent Chair Exit = chair_seat (renamed; seat_exit with a repeat count while the seat stays
+    # empty). Missing Candidate: the same seat tracker, one alert once a candidate has been away 5 min.
+    "missing_candidate": ("missing_candidate_det", "missing_candidate_detection"),
 }
 if PROXIMITY_ENGINE != "old":
     ANALYTIC_SPEC.pop("proximity", None)
@@ -630,7 +634,7 @@ def _posture_boxes(result):
 
 # Stateful analytics that pick their own frames: before the model pass, module.wants(camera key, t) says whether
 # this camera needs the model now (tablet: every 5 s while registering / checking, every 2 min in between).
-_WANTS_MODULE = {"tablet": "tablet_det", "chair_seat": "chair_seat_det"}
+_WANTS_MODULE = {"tablet": "tablet_det", "chair_seat": "chair_seat_det", "missing_candidate": "chair_seat_det"}
 _wants_fns = {}
 
 

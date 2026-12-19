@@ -1,7 +1,22 @@
 """
-Chair-Seat analytic (script code `chair_seat`, Dec 2026): the Chair-Analytics prototype
-(/root/Proximity-script/Chair-Analytics: seat_occupancy/ + chair_lines.py, run there by live_both.py) as an analytic of
-the unified detector. One camera, two checks, one alert folder (chair_seat_detection):
+Seat analytics on one shared seat tracker (Dec 2026), from the Chair-Analytics prototype
+(/root/Proximity-script/Chair-Analytics: seat_occupancy/ + chair_lines.py, run there by live_both.py):
+
+  FREQUENT CHAIR EXIT (script code `chair_seat`, folder chair_seat_detection, event seat_exit)
+    A seated candidate leaves -> alert, count 1. While the seat stays empty, another alert every CHAIR_SEAT_REPEAT_S
+    (30 s): count 2, 3, ... (violation_count; violation_chain = one id per absence). The candidate sits back down
+    (confirmed: CONFIRM_RETURN_S seated) -> the count resets; the next departure starts again at 1.
+  MISSING CANDIDATE (script code `missing_candidate`, folder missing_candidate_detection, event missing_candidate;
+    entry points in missing_candidate_det.py)
+    The same absence, timed from the last frame the candidate was seen in the seat: still empty after
+    MISSING_CANDIDATE_S (300 s) -> ONE alert, the seat in a red box. Back before that -> the timer resets.
+
+  Both read the same per-camera tracker (_trackers): calibration, the posture/person passes and the seat state run once
+  per camera whichever of the two (or both) are assigned. After a video hole longer than MAX_STEP nothing is repeated
+  or timed out until the seat has been seen empty again for CONFIRM_EMPTY_S, and while the candidate is sitting back
+  down (return not yet confirmed) nothing is raised.
+
+The rest of this note describes the seat tracker and the (switched off) chair check.
 
 SEAT EXIT (every camera) - seat_occupancy, PDF "Seat Occupancy and Exit Counting":
   1. Calibration: for the first CHAIR_SEAT_CALIB_S (180) seconds a frame every 5 s goes through the posture model;
@@ -13,7 +28,8 @@ SEAT EXIT (every camera) - seat_occupancy, PDF "Seat Occupancy and Exit Counting
      (appearance check); those are "held" and only logged. A video hole longer than MAX_STEP drops pending decisions.
   -> alert `seat_exit`: the occupied and the empty frame side by side with close-ups (seat_evidence.composite).
 
-CHAIR ROLLED OUT (only cameras with row lines) - chair_lines.SlotWatch:
+CHAIR ROLLED OUT - OFF by default since 19 Dec 2026 (CHAIR_SEAT_CHAIR=1 turns it back on; yolov10x then loads the
+first time it is needed). Only cameras with row lines - chair_lines.SlotWatch:
   needs CHAIR_SEAT_ROWS_DIR/<camera key>.json ({"rows": [...]}, see chair_seat/chair_lines.py; camera key =
   "<device>_<camera no>" for RTSP, the channel code for HLS). Every 5 s the chairs are detected (yolov10x at 640, 960
   and 1920 px). Slots of occupied chairs are learnt in the first 180 s; afterwards an occupied chair standing more than
@@ -33,6 +49,7 @@ import json
 import logging
 import os
 import threading
+import uuid
 
 import cv2
 
@@ -47,7 +64,9 @@ logger = logging.getLogger(__name__)
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 SAMPLE_S = float(os.environ.get("CHAIR_SEAT_SAMPLE_S", "2"))      # live_both.py --sample (default 2)
 CALIB_S = float(os.environ.get("CHAIR_SEAT_CALIB_S", "180"))       # live.monitor calib_s
-CHAIR_ON = os.environ.get("CHAIR_SEAT_CHAIR", "1").strip() not in ("0", "false", "no", "")
+CHAIR_ON = os.environ.get("CHAIR_SEAT_CHAIR", "0").strip() not in ("0", "false", "no", "")
+REPEAT_S = float(os.environ.get("CHAIR_SEAT_REPEAT_S", "30"))      # Frequent Chair Exit: next count while still empty
+MISSING_S = float(os.environ.get("MISSING_CANDIDATE_S", "300"))    # Missing Candidate: away this long -> alert
 CONFIG_DIR = os.environ.get("CHAIR_SEAT_CONFIG_DIR", "") or os.path.join(BASE_DIR, "results", "chair_seat_config")
 ROWS_DIR = os.environ.get("CHAIR_SEAT_ROWS_DIR", "") or os.path.join(CONFIG_DIR, "rows")
 SEATS_DIR = os.path.join(CONFIG_DIR, "seats")
@@ -142,18 +161,47 @@ def _rows_for(key, camera_no=None, frame_shape=None):
     return None
 
 
-def _init(state, t, key, session, frame_shape=None):
-    st = state.get("chair_seat")
-    if st is not None and st.get("session") == session:
-        return st
-    rows = _rows_for(key, (state.get("report_to") or {}).get("camera_no"), frame_shape)
-    st = state["chair_seat"] = dict(
-        session=session, key=key, t0=t, phase="calibrate", cal_boxes=[], cal_frame=None, cal_due=t,
-        seats=[], boxes=[], cfg=[], refs={}, holding=set(), last_t=None, gaps=0, frames=0, departures=0, held=0,
-        rows=rows, watch=L.SlotWatch() if rows else None, chair_due=t, chair_pic=False, chair_alerts=0)
-    logger.info(f"[chair_seat] {key}: new session {session} - calibrating seats for {CALIB_S:.0f} s; chair check "
-                f"{'ON (' + str(len(rows)) + ' row lines)' if rows else 'off (no row lines for this camera)'}")
+_trackers = {}                  # (camera key, session) -> the camera's seat tracker (one per camera, shared by both analytics)
+_trackers_lock = threading.Lock()
+MAX_EVENTS = 200                # decided alerts kept for the analytics that have not read them yet
+
+# which analytic reads which event: Frequent Chair Exit (chair_seat) the exits (and chair roll-outs if switched on),
+# Missing Candidate the 5-minute alerts
+KIND_EVENTS = {"chair_seat": ("seat_exit", "chair_moved"), "missing_candidate": ("missing_candidate",)}
+
+
+def _init(state, t, key, session, frame_shape=None, kind="chair_seat"):
+    """The camera's tracker for this exam shift, created at the first frame either analytic sees. state["chair_seat"]
+    points at it for each analytic (each keeps its own read position in state["seat_seen"])."""
+    with _trackers_lock:
+        st = _trackers.get((key, session))
+        if st is None:
+            for k in [k for k in _trackers if k[0] == key]:     # the camera's tracker of an earlier shift
+                del _trackers[k]
+            rows = _rows_for(key, (state.get("report_to") or {}).get("camera_no"), frame_shape)
+            st = _trackers[(key, session)] = dict(
+                session=session, key=key, t0=t, phase="calibrate", cal_boxes=[], cal_frame=None, cal_due=t,
+                seats=[], boxes=[], cfg=[], refs={}, holding=set(), last_t=None, gaps=0, frames=0, departures=0,
+                held=0, rows=rows, watch=L.SlotWatch() if rows else None, chair_due=t, chair_pic=False,
+                chair_alerts=0, absent={}, resumed=None, repeats=0, missing=0, events=[], seq=0, readers=set(),
+                summary=False)
+            logger.info(f"[chair_seat] {key}: new session {session} - calibrating seats for {CALIB_S:.0f} s; chair "
+                        f"check {'ON (' + str(len(rows)) + ' row lines)' if rows else 'off'}")
+        st["readers"].add(kind)
+    if state.get("chair_seat") is not st:
+        state["chair_seat"], state["seat_seen"] = st, st["seq"]     # a new reader starts at the current event
     return st
+
+
+def _emit(st, event, img, extra):
+    """Queue a decided alert for the analytics that read this event (nobody reads it: not even drawn)."""
+    st["seq"] += 1
+    st["events"].append((st["seq"], event, img, extra))
+    del st["events"][:-MAX_EVENTS]
+
+
+def _wanted(st, event):
+    return any(event in KIND_EVENTS.get(k, ()) for k in st["readers"])
 
 
 # ------------------------------------------------------------------------------------------------ seat exit
@@ -206,6 +254,7 @@ def _seat_step(st, t, frame, sitting, unsure, models, label):
     """run.process, one sampled frame. Returns the seat-exit alerts."""
     if st["last_t"] is not None and t - st["last_t"] > MAX_STEP:
         st["gaps"] += 1                      # lost video is not an empty seat
+        st["resumed"] = t                    # ... and no repeat / missing alert until the seat is seen empty again
         for s in st["seats"]:
             s.clear_pending()
             s.clear_return()
@@ -228,7 +277,8 @@ def _seat_step(st, t, frame, sitting, unsure, models, label):
         for i in waiting:
             taken = [sitting[j] for k, j in found.items() if k != i]
             near[i] = seat_presence.near(boxes[i], persons, taken)
-    alerts = []
+    absent = st["absent"]                    # seat index -> the open absence (count, timer)
+    settled = st["resumed"] is None or t - st["resumed"] >= K.CONFIRM_EMPTY_S
     for i, seat in enumerate(seats):
         since = seat.pending_since
         what = seat.update(t, i in found, i in vague, data, bool(near.get(i)), alike.get(i, False))
@@ -243,17 +293,66 @@ def _seat_step(st, t, frame, sitting, unsure, models, label):
             occ_t, occ = seat.last_occupied
             since = t if since is None else since
             st["departures"] += 1
-            job = dict(camera=label, seat=seat.seat_id, count=seat.exit_count, box=boxes[i],
-                       occupied=(_tod(occ_t), occ), empty=(_tod(t), data))
-            try:
-                img = EV.composite(job)
-            except Exception as e:
-                logger.error(f"[chair_seat] {label}: seat {seat.seat_id} exit picture failed: {e}")
-                continue
+            ab = absent[i] = dict(chain=uuid.uuid4().hex[:12], count=1, seen_t=occ_t, seen=occ,
+                                  next=t + REPEAT_S, missing=False)
             logger.warning(f"[chair_seat] {label}: SEAT EXIT seat {seat.seat_id} (missing {t - since:.0f} s, "
-                           f"departure count {seat.exit_count})")
-            alerts.append((img, "seat_exit", {"issue": "seat_exit"}))
-    return alerts
+                           f"exit count 1)")
+            _exit_alert(st, label, seat, boxes[i], ab, t, data)
+        elif what == "occupied":
+            ab = absent.pop(i, None)
+            if ab is not None:
+                logger.info(f"[chair_seat] {label}: seat {seat.seat_id} candidate back after {t - ab['seen_t']:.0f} s "
+                            f"- exit count {ab['count']} reset" + ("" if ab["missing"] else ", missing timer reset"))
+        elif i in absent and seat.status == 0 and seat.returning_since is None and settled:
+            ab = absent[i]                   # still away (and not sitting back down right now)
+            if t >= ab["next"] - 0.25:
+                ab["count"] += 1
+                ab["next"] = t + REPEAT_S
+                st["repeats"] += 1
+                logger.warning(f"[chair_seat] {label}: seat {seat.seat_id} still empty - exit count {ab['count']}")
+                _exit_alert(st, label, seat, boxes[i], ab, t, data)
+            if not ab["missing"] and t - ab["seen_t"] >= MISSING_S:
+                ab["missing"] = True
+                st["missing"] += 1
+                logger.warning(f"[chair_seat] {label}: MISSING CANDIDATE seat {seat.seat_id} - away "
+                               f"{t - ab['seen_t']:.0f} s")
+                _missing_alert(st, label, seat, boxes[i], ab, t, data)
+    return []
+
+
+def _away(s):
+    s = int(s)
+    return f"{s // 60} min {s % 60:02d} s"
+
+
+def _exit_alert(st, label, seat, box, ab, t, data):
+    """Frequent Chair Exit: the last frame with the candidate and the empty seat now, with the absence's count."""
+    if not _wanted(st, "seat_exit"):
+        return
+    job = dict(camera=label, seat=seat.seat_id, count=ab["count"], box=box, occupied=(_tod(ab["seen_t"]), ab["seen"]),
+               empty=(_tod(t), data),
+               title=f"camera {label}   seat {seat.seat_id}   exit count {ab['count']}   away {_away(t - ab['seen_t'])}")
+    try:
+        img = EV.composite(job)
+    except Exception as e:
+        logger.error(f"[chair_seat] {label}: seat {seat.seat_id} exit picture failed: {e}")
+        return
+    _emit(st, "seat_exit", img, {"issue": "seat_exit", "violation_count": ab["count"], "violation_chain": ab["chain"]})
+
+
+def _missing_alert(st, label, seat, box, ab, t, data):
+    """Missing Candidate: the seat in a red box, empty for MISSING_S since the candidate was last seen in it."""
+    if not _wanted(st, "missing_candidate"):
+        return
+    job = dict(camera=label, seat=seat.seat_id, count=ab["count"], box=box, occupied=(_tod(ab["seen_t"]), ab["seen"]),
+               empty=(_tod(t), data), labels=("LAST SEEN", "STILL EMPTY"), title_colour=(80, 80, 255),
+               title=f"MISSING CANDIDATE   camera {label}   seat {seat.seat_id}   away {_away(t - ab['seen_t'])}")
+    try:
+        img = EV.composite(job)
+    except Exception as e:
+        logger.error(f"[chair_seat] {label}: seat {seat.seat_id} missing picture failed: {e}")
+        return
+    _emit(st, "missing_candidate", img, {"issue": "missing_candidate"})
 
 
 # ------------------------------------------------------------------------------------------------ chair moved
@@ -268,59 +367,72 @@ def _chair_step(st, t, frame, sitting, models, label):
         except Exception as e:
             logger.warning(f"[chair_seat] {label}: cannot write the row picture: {e}")
         st["chair_pic"] = True
-    alerts = []
     for al in st["watch"].update(rel, chairs, sitting, st["rows"], frame.shape[0]):
         st["chair_alerts"] += 1
         logger.warning(f"[chair_seat] {label}: CHAIR ROLLED OUT row {al['row']} - {al['behind_px']} px behind its "
                        f"place ({al['share']} chair widths) for {al['t'] - al['since']:.0f} s")
-        alerts.append((L.draw(frame, st["rows"], al), "chair_moved", {"issue": "chair_moved"}))
-    return alerts
+        if _wanted(st, "chair_moved"):
+            _emit(st, "chair_moved", L.draw(frame, st["rows"], al), {"issue": "chair_moved"})
 
 
 # ------------------------------------------------------------------------------------------------ entry points
-def evaluate(result, frame, state, t, camera_id, cooldown_s, session):
-    """result: ChairSeatBackend's dict(frame, sitting, unsure, models, damaged) for this frame."""
+def evaluate(result, frame, state, t, camera_id, cooldown_s, session, kind="chair_seat"):
+    """result: ChairSeatBackend's dict(frame, sitting, unsure, models, damaged) for this frame. kind: the analytic
+    asking (chair_seat = Frequent Chair Exit, missing_candidate = Missing Candidate). The camera's tracker is stepped
+    by whichever asks first for a frame; each then gets the alerts of its own events decided since it last asked."""
     if not result or frame is None:
         return []
     key = _camera_key(state, camera_id)
     fr = result.get("frame")
-    st = _init(state, t, key, session or "nosession", None if fr is None else fr.shape)
+    st = _init(state, t, key, session or "nosession", None if fr is None else fr.shape, kind)
     label = _label(state, key)
-    if result.get("damaged"):               # grey decoder-loss frame: skipped, as the prototype's readers did
+    if not result.get("damaged"):           # grey decoder-loss frame: skipped, as the prototype's readers did
+        _step(st, t, result, label)
+    else:
         _set_due(key, t + 0.5)
-        return []
-    frame, sitting, unsure, models = result["frame"], result["sitting"], result["unsure"], result["models"]
-    alerts = []
+    return _read(st, state, kind)
 
+
+def _step(st, t, result, label):
+    frame, sitting, unsure, models = result["frame"], result["sitting"], result["unsure"], result["models"]
     if st["phase"] == "calibrate":
         if t >= st["cal_due"]:
             st["cal_boxes"].append(sitting)
             st["cal_frame"], st["cal_due"] = frame, t + K.CALIB_STEP_S
         if t - st["t0"] >= CALIB_S:
             _finish_calibration(st, label)
-        seat_next = st["cal_due"] if st["phase"] == "calibrate" else t + SAMPLE_S
-    elif t >= st.get("seat_due", 0.0) - 0.25:      # wants() is asked for a whole batch before any evaluation:
-        alerts += _seat_step(st, t, frame, sitting, unsure, models, label)   # keep the SAMPLE_S spacing here too
-        seat_next = st["seat_due"] = t + SAMPLE_S
+        seat_next = st["cal_due"]
+        if st["phase"] == "monitor":         # just calibrated: the first seat sample is the next one (the other
+            seat_next = st["seat_due"] = t + SAMPLE_S   # analytic evaluating this same frame must not step it)
+    elif t >= st.get("seat_due", 0.0) - 0.25:      # wants() is asked for a whole batch before any evaluation, and
+        _seat_step(st, t, frame, sitting, unsure, models, label)   # both analytics evaluate the same frame:
+        seat_next = st["seat_due"] = t + SAMPLE_S                  # keep the SAMPLE_S spacing here
     else:
         seat_next = st["seat_due"]
 
     if st["watch"] is not None and t >= st["chair_due"] - 0.25:
         st["chair_due"] = t + L.STEP_S
         try:
-            alerts += _chair_step(st, t, frame, sitting, models, label)
+            _chair_step(st, t, frame, sitting, models, label)
         except Exception as e:
             logger.error(f"[chair_seat] {label}: chair check failed: {e}")
     nxt = seat_next if st["watch"] is None else min(seat_next, st["chair_due"])
-    _set_due(key, nxt)
-    return alerts
+    _set_due(st["key"], nxt)
 
 
-def flush(state, now):
-    """Nothing is held back for later: alerts are reported when they are decided. At shutdown, log the summary."""
+def _read(st, state, kind):
+    """The alerts of this analytic's events queued since it last read them."""
+    seen, mine = state.get("seat_seen", 0), KIND_EVENTS.get(kind, ())
+    state["seat_seen"] = st["seq"]
+    return [(img, event, dict(extra)) for seq, event, img, extra in st["events"] if seq > seen and event in mine]
+
+
+def flush(state, now, kind="chair_seat"):
+    """Nothing is held back for later: alerts are reported when they are decided. At shutdown, log the summary once."""
     st = state.get("chair_seat")
-    if now is None and st:
+    if now is None and st and not st["summary"]:
+        st["summary"] = True
         logger.info(f"[chair_seat] {st['key']}: run ended - {len(st['seats'])} seats, {st['frames']} frames, "
-                    f"{st['gaps']} video gaps, {st['departures']} seat exits, {st['held']} held, "
-                    f"{st['chair_alerts']} chair alerts")
+                    f"{st['gaps']} video gaps, {st['departures']} seat exits, {st['repeats']} repeat counts, "
+                    f"{st['missing']} missing candidates, {st['held']} held, {st['chair_alerts']} chair alerts")
     return []

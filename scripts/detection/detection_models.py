@@ -230,10 +230,17 @@ class ChairSeatBackend(_Backend):
         if torch.cuda.is_available():
             optimize = getattr(posture, "optimize_for_inference", None) or posture.inference
             optimize(dtype=torch.float16, batch_size=self.batch_size)
-        chair_model, person_model = YOLO(self.chair_path), YOLO(self.person_path)
+        person_model = YOLO(self.person_path)
+        chair_model = []                             # yolov10x only when the (default off) chair check first needs it
+
+        def chairs(frame):
+            if not chair_model:
+                chair_model.append(YOLO(self.chair_path))
+            return L.detect_chairs(chair_model[0], frame)
+
         return types.SimpleNamespace(
             posture=posture,
-            chairs=lambda frame: L.detect_chairs(chair_model, frame),
+            chairs=chairs,
             persons=lambda frame: [[float(v) for v in b] for b in person_model.predict(
                 frame, imgsz=1920, conf=K.PERSON_CONF, classes=[0], verbose=False)[0].boxes.xyxy.cpu().numpy()])
 
@@ -325,6 +332,7 @@ BACKENDS = {
     # Dec 2026: the tablet detection (script `tablet`): OWLv2 tablet detector + YOLO11m persons.
     "tablet": TabletBackend("tablet", os.path.join(MODELS_DIR, "yolo11m.pt")),
     # Dec 2026: the Chair-Seat analytic (script `chair_seat`): posture RF-DETR + yolov10x chairs + yolo26m persons.
+    # missing_candidate (Missing Candidate) reads the same models through the same seat tracker (model_for).
     "chair_seat": ChairSeatBackend("chair_seat", os.path.join(MODELS_DIR, "posture_rfdetr.pth"),
                                    batch_size=int(os.environ.get("CHAIR_SEAT_BATCH", "4"))),
     "posture_rfdetr": RFDetrBackend("posture_rfdetr", os.path.join(MODELS_DIR, "posture_rfdetr.pth"),

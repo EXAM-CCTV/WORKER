@@ -1,4 +1,5 @@
-"""Chair-Seat analytic (chair_seat_det.py + chair_seat/): rule tests with made-up detections, no models, no video.
+"""Seat analytics - Frequent Chair Exit (chair_seat) and Missing Candidate (missing_candidate), one seat tracker
+(chair_seat_det.py + missing_candidate_det.py + chair_seat/): rule tests with made-up detections, no models, no video.
 
 The scenarios are the Chair-Analytics prototype's own tests (seat_occupancy/test_engine.py, test_lines.py), run here
 through the worker's code: the seat scenarios go through chair_seat_det.evaluate exactly as unified_detector calls it
@@ -17,6 +18,7 @@ sys.path.insert(0, DET)
 os.environ.setdefault("CHAIR_SEAT_CONFIG_DIR", tempfile.mkdtemp())
 
 import chair_seat_det as M  # noqa: E402
+import missing_candidate_det as MC  # noqa: E402
 from chair_seat import chair_lines as L  # noqa: E402
 from chair_seat.seat_engine import match  # noqa: E402
 from chair_seat.seat_presence import near  # noqa: E402
@@ -38,11 +40,18 @@ class Models:
         return self._c(self.t)
 
 
-def run(sitting_at, until, persons=None, unsure_at=None, gaps=(), key="9001", chairs=None, rows=None):
-    """Drive one camera through evaluate(). sitting_at(t) -> sitting boxes at t seconds after the start.
-    gaps: [(from, to)] seconds with no frames at all. Returns (alerts, state)."""
-    state, models, alerts = {}, Models(persons, chairs), []
-    state["report_to"] = dict(device_id="dev", camera_no=key, exam_id="1", shift_id="1", source_type="RTSP")
+ENTRY = {"chair_seat": M.evaluate, "missing_candidate": MC.evaluate}
+
+
+def run(sitting_at, until, persons=None, unsure_at=None, gaps=(), key="9001", chairs=None, rows=None,
+        kinds=("chair_seat",)):
+    """Drive one camera through evaluate() of each analytic in kinds, in that order on every frame, as
+    unified_detector does. sitting_at(t) -> sitting boxes at t seconds after the start.
+    gaps: [(from, to)] seconds with no frames at all. Returns (alerts, tracker)."""
+    models, alerts = Models(persons, chairs), []
+    states = {k: {"report_to": dict(device_id="dev", camera_no=key, exam_id="1", shift_id="1", source_type="RTSP")}
+              for k in kinds}
+    M._trackers.pop((f"dev_{key}", "exam1_shift1"), None)
     if rows is not None:
         os.makedirs(M.ROWS_DIR, exist_ok=True)
         import json
@@ -55,9 +64,10 @@ def run(sitting_at, until, persons=None, unsure_at=None, gaps=(), key="9001", ch
             models.t = t
             res = dict(frame=FRAME, sitting=sitting_at(t), unsure=(unsure_at(t) if unsure_at else []),
                        models=models, damaged=False)
-            alerts += M.evaluate(res, FRAME, state, T0 + t, f"dev_{key}", 0, "exam1_shift1")
+            for k in kinds:
+                alerts += ENTRY[k](res, FRAME, states[k], T0 + t, f"dev_{key}", 0, "exam1_shift1")
         t += 1.0
-    return alerts, state["chair_seat"]
+    return alerts, states[kinds[0]]["chair_seat"]
 
 
 CAL = M.CALIB_S + 5                     # first second after calibration
@@ -78,7 +88,16 @@ def seq(*parts):
 
 
 def exits(alerts):
-    return [a for a in alerts if a[1] == "seat_exit"]
+    """The departures (exit count 1); the repeat counts while the seat stays empty are counts(...)."""
+    return [a for a in alerts if a[1] == "seat_exit" and a[2]["violation_count"] == 1]
+
+
+def counts(alerts):
+    return [a[2]["violation_count"] for a in alerts if a[1] == "seat_exit"]
+
+
+def missing(alerts):
+    return [a for a in alerts if a[1] == "missing_candidate"]
 
 
 SIT, GONE = [A], []
@@ -127,8 +146,9 @@ def test_person_walks_away_later_exit_is_delayed_not_lost():
 def test_seat_exit_alert_picture_and_event():
     at, until = seq((30, SIT), (60, GONE))
     alerts, _ = run(at, until, key="pic")
-    (img, kind, extra), = alerts
-    assert kind == "seat_exit" and extra == {"issue": "seat_exit"}
+    img, kind, extra = alerts[0]
+    assert kind == "seat_exit" and extra["issue"] == "seat_exit" and extra["violation_count"] == 1
+    assert len(extra["violation_chain"]) == 12
     assert img.ndim == 3 and img.shape[1] == 1920 and img.shape[0] > 700
 
 
@@ -202,8 +222,9 @@ def test_slot_rules(name, steps, seated, want):
     assert slot_play(steps, seated) == want, name
 
 
-def test_chair_check_through_the_module():
+def test_chair_check_through_the_module(monkeypatch):
     """Row lines for the camera switch the chair check on; a seated chair rolled out raises one chair_moved alert."""
+    monkeypatch.setattr(M, "CHAIR_ON", True)
     frame_chairs = lambda t: BASE if t < 300 else roll(480)            # noqa: E731
     big = np.full((1000, 1000, 3), 40, np.uint8)
     global FRAME
@@ -255,8 +276,9 @@ def test_two_frames_of_one_camera_in_one_batch_keep_the_sample_spacing():
     assert st["frames"] == n + 1
 
 
-def test_row_lines_found_by_channel_code():
+def test_row_lines_found_by_channel_code(monkeypatch):
     """HLS: the packet's device id is the camera row id; row files are named by the channel code."""
+    monkeypatch.setattr(M, "CHAIR_ON", True)
     import json
     os.makedirs(M.ROWS_DIR, exist_ok=True)
     with open(os.path.join(M.ROWS_DIR, "555001.json"), "w") as f:
@@ -285,8 +307,9 @@ def test_scheduler_force_persistent(monkeypatch):
     assert seen and all(not has_state for has_state, _ in seen)
 
 
-def test_row_lines_scaled_to_the_frame():
+def test_row_lines_scaled_to_the_frame(monkeypatch):
     import json
+    monkeypatch.setattr(M, "CHAIR_ON", True)
     os.makedirs(M.ROWS_DIR, exist_ok=True)
     with open(os.path.join(M.ROWS_DIR, "555003.json"), "w") as f:
         json.dump({"width": 640, "height": 480, "rows": [{"name": "A", "points": [[100, 200], [300, 240]],
@@ -310,3 +333,85 @@ def test_hls_pipe_capture_has_grab_and_retrieve():
     ok, f = cap.retrieve()
     assert ok and f is FRAME and cap.retrieve() == (False, None)
     assert cap.grab() is False
+
+
+# ---- Frequent Chair Exit count, Missing Candidate timer (19 Dec 2026) --------------------------------------------
+def test_chair_check_is_off_by_default():
+    assert not M.CHAIR_ON and M._rows_for("x_555001", "555001") is None
+
+
+def test_exit_count_goes_up_while_the_seat_stays_empty():
+    at, until = seq((30, SIT), (100, GONE))
+    alerts, st = run(at, until, key="count")
+    assert counts(alerts) == [1, 2, 3]                          # exit ~20 s after leaving, then every 30 s
+    assert len({a[2]["violation_chain"] for a in alerts}) == 1  # one absence, one chain
+    assert missing(alerts) == []                                # Missing Candidate not assigned: nothing drawn for it
+
+
+def test_exit_count_resets_when_the_candidate_comes_back():
+    at, until = seq((30, SIT), (70, GONE), (30, SIT), (70, GONE))
+    alerts, _ = run(at, until, key="reset")
+    assert counts(alerts) == [1, 2, 1, 2]
+    chains = [a[2]["violation_chain"] for a in alerts]
+    assert chains[0] == chains[1] != chains[2] == chains[3]
+
+
+def test_sitting_back_down_stops_the_count_before_the_return_is_confirmed():
+    """A seated candidate seen again (return not yet confirmed, CONFIRM_RETURN_S) gets no further count."""
+    at, until = seq((30, SIT), (49, GONE), (4, SIT), (30, SIT))
+    alerts, _ = run(at, until, key="sitting")
+    assert counts(alerts) == [1]
+
+
+@pytest.mark.parametrize("name,parts,want", [
+    ("away 5 min 30 s", [(30, SIT), (330, GONE)], 1),
+    ("away 4 min", [(30, SIT), (240, GONE)], 0),
+    ("away 12 min: one alert", [(30, SIT), (720, GONE)], 1),
+    ("back before 5 min resets the timer", [(30, SIT), (240, GONE), (30, SIT), (240, GONE)], 0),
+    ("back, then away 5 min again", [(30, SIT), (330, GONE), (30, SIT), (330, GONE)], 2),
+])
+def test_missing_candidate_timer(name, parts, want):
+    at, until = seq(*parts)
+    alerts, _ = run(at, until, key="m" + name.replace(" ", "")[:18], kinds=("missing_candidate",))
+    assert len(missing(alerts)) == want, name
+    assert [a for a in alerts if a[1] != "missing_candidate"] == []      # only its own alerts
+    for img, _, extra in missing(alerts):
+        assert extra == {"issue": "missing_candidate"} and img.ndim == 3 and img.shape[1] == 1920
+
+
+def test_missing_timer_counts_from_the_last_frame_seen_in_the_seat():
+    at, until = seq((30, SIT), (310, GONE))
+    alerts, st = run(at, until, key="mfrom", kinds=("missing_candidate",))
+    assert len(missing(alerts)) == 1
+
+
+def test_both_analytics_share_one_tracker():
+    at, until = seq((30, SIT), (330, GONE))
+    one, st1 = run(at, until, key="solo")
+    both, st2 = run(at, until, key="both", kinds=("chair_seat", "missing_candidate"))
+    assert st2["frames"] == st1["frames"]                       # the seat is stepped once per sample, not twice
+    assert counts(both) == counts(one) and counts(one)[-1] == len(counts(one)) > 5
+    assert len(missing(both)) == 1
+
+
+def test_lost_video_during_an_absence_waits_before_timing_out():
+    """After a hole in the video nothing is raised until the seat has been seen empty again for CONFIRM_EMPTY_S;
+    a candidate who came back during the hole is seen sitting and the absence ends."""
+    at, until = seq((30, SIT), (60, GONE), (400, GONE), (6, GONE), (40, SIT))   # first frames after the hole miss her
+    alerts, st = run(at, until, gaps=[(CAL + 90, CAL + 490)], key="mgap1", kinds=("chair_seat", "missing_candidate"))
+    assert missing(alerts) == [] and counts(alerts) == [1, 2] and st["absent"] == {}
+    at, until = seq((30, SIT), (60, GONE), (400, GONE), (40, GONE))
+    alerts, _ = run(at, until, gaps=[(CAL + 90, CAL + 490)], key="mgap2", kinds=("chair_seat", "missing_candidate"))
+    assert len(missing(alerts)) == 1
+
+
+def test_missing_candidate_registered_everywhere():
+    import unified_detector as U
+    assert U.model_for("missing_candidate") == "chair_seat"
+    assert U.STATEFUL_SPEC["missing_candidate"] == ("missing_candidate_det", "missing_candidate_detection")
+    assert U.COOLDOWNS["missing_candidate"] == 0 and hasattr(U.EVALUATORS["missing_candidate"], "flush")
+    from pipeline import master_pipeline as P
+    assert "missing_candidate" in P.UNIFIED_SCRIPTS and "missing_candidate" in P.CONTINUOUS_SCRIPTS
+    assert P._session_group("missing_candidate") == "chair_seat" and "missing_candidate" in P._SELF_PACED
+    assert P._hls_hold_open([{"enabled_scripts": ["missing_candidate"]}])
+    assert MC.wants is M.wants
