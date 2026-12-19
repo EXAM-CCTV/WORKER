@@ -94,6 +94,8 @@ SCRIPT_CLASSIFICATION_MAP = {
     "proximity_cubicle": ["computer lab", "inside classroom"],
     # Exam tablet left its desk (tablet_det.py) -> rooms where candidates sit with tablets
     "tablet":          ["computer lab", "inside classroom"],
+    # Dec 2026: a candidate leaving the seat / a seated candidate's chair rolled out (chair_seat_det.py)
+    "chair_seat":      ["computer lab", "inside classroom"],
 }
 
 # The "Camera Type" dropdown on the Add Script dialog offers the SOP group names

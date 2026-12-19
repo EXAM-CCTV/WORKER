@@ -14,6 +14,7 @@ There is no fallback between models: an analytic whose model isn't loaded doesn'
   proximity_cubicle       yolo11m + pose + depth + CLIP role head   proximity_cubicle (and proximity with
                                                 PROXIMITY_ENGINE=cubicle)
   tablet                  OWLv2 tablet detector + yolo11m persons   tablet
+  chair_seat              posture RF-DETR + yolov10x chairs + yolo26m persons   chair_seat
 
 Exam-safety rules every wrapper follows:
   * The unified worker loads the models its run needs before the first frame
@@ -197,6 +198,70 @@ class TabletBackend(_Backend):
         return [dict(dets=model.det(f), persons=r.boxes.xyxy.cpu().numpy().tolist()) for f, r in zip(frames, people)]
 
 
+class ChairSeatBackend(_Backend):
+    """The Chair-Seat analytic's models (script `chair_seat`, Dec 2026), as the Chair-Analytics prototype ran them:
+      posture_rfdetr  sitting / standing / unsure, RF-DETR Medium 768 px, conf 0.25 (New-System/posture.Posture) - run
+                      here on every frame chair_seat_det.wants();
+      yolov10x        chairs (COCO class 56) at 640, 960 and 1920 px, merged (chair_lines.detect_chairs) - and
+      monitor_person_yolo26m  persons at 1920 px, conf 0.15 (seat_occupancy/presence.Presence) - both run by
+                      chair_seat_det itself, only when a camera needs them (a chair sample every 5 s on cameras with row
+                      lines; persons only while a seat is about to be reported empty).
+    Frames are prepared as the prototype's readers did (half-width DVR frames widened, wider than 1920 scaled down;
+    grey decoder-loss frames marked damaged). predict() returns one dict(frame, sitting, unsure, models, damaged) per
+    frame. The path is posture_rfdetr.pth; the two YOLO files sit next to it."""
+
+    def __init__(self, name, path, batch_size=4):
+        super().__init__(name, path)
+        self.batch_size = batch_size
+        d = os.path.dirname(path)
+        self.chair_path = os.path.join(d, "yolov10x.pt")
+        self.person_path = os.path.join(d, "monitor_person_yolo26m.pt")
+
+    def _load(self):
+        import types
+        from rfdetr import RFDETRMedium
+        from ultralytics import YOLO
+        for p in (self.chair_path, self.person_path):
+            if not os.path.exists(p):
+                raise FileNotFoundError(p)
+        from chair_seat import chair_lines as L
+        from chair_seat import seat_config as K
+        posture = RFDETRMedium(pretrain_weights=self.path, resolution=768, num_classes=3)
+        if torch.cuda.is_available():
+            optimize = getattr(posture, "optimize_for_inference", None) or posture.inference
+            optimize(dtype=torch.float16, batch_size=self.batch_size)
+        chair_model, person_model = YOLO(self.chair_path), YOLO(self.person_path)
+        return types.SimpleNamespace(
+            posture=posture,
+            chairs=lambda frame: L.detect_chairs(chair_model, frame),
+            persons=lambda frame: [[float(v) for v in b] for b in person_model.predict(
+                frame, imgsz=1920, conf=K.PERSON_CONF, classes=[0], verbose=False)[0].boxes.xyxy.cpu().numpy()])
+
+    def _predict(self, model, frames):
+        import cv2
+        from chair_seat import _shared as S
+        from chair_seat import seat_config as K
+        out = [None] * len(frames)
+        ready = []                                   # (index, fitted frame) of the frames that are not damaged
+        for i, f in enumerate(frames):
+            if S.is_damaged(f):
+                out[i] = dict(damaged=True)
+            else:
+                ready.append((i, S.fit(f)))
+        for start in range(0, len(ready), self.batch_size):
+            part = ready[start:start + self.batch_size]
+            chunk = [cv2.cvtColor(f, cv2.COLOR_BGR2RGB) for _, f in part]
+            padded = chunk + [chunk[-1]] * (self.batch_size - len(chunk))
+            dets = model.posture.predict(padded, threshold=0.25, include_source_image=False)
+            dets = dets if isinstance(dets, list) else [dets]
+            for (i, f), d in zip(part, dets[:len(part)]):
+                boxes = [(list(map(float, b)), int(c), float(p)) for b, c, p in zip(d.xyxy, d.class_id, d.confidence)]
+                out[i] = dict(frame=f, models=model, damaged=False,
+                              sitting=[b for b, c, p in boxes if c == 0 and p >= K.SIT_CONF],
+                              unsure=[b for b, c, p in boxes if c == 2])
+        return out
+
+
 class RFDetrBackend(_Backend):
     """RF-DETR Medium. Returns supervision.Detections (xyxy, confidence, class_id).
     On CUDA it is traced in FP16 for a fixed batch size, so smaller batches are
@@ -259,6 +324,9 @@ BACKENDS = {
     "proximity_cubicle": CubicleProximityBackend("proximity_cubicle", os.path.join(MODELS_DIR, "yolo11m.pt")),
     # Dec 2026: the tablet detection (script `tablet`): OWLv2 tablet detector + YOLO11m persons.
     "tablet": TabletBackend("tablet", os.path.join(MODELS_DIR, "yolo11m.pt")),
+    # Dec 2026: the Chair-Seat analytic (script `chair_seat`): posture RF-DETR + yolov10x chairs + yolo26m persons.
+    "chair_seat": ChairSeatBackend("chair_seat", os.path.join(MODELS_DIR, "posture_rfdetr.pth"),
+                                   batch_size=int(os.environ.get("CHAIR_SEAT_BATCH", "4"))),
     "posture_rfdetr": RFDetrBackend("posture_rfdetr", os.path.join(MODELS_DIR, "posture_rfdetr.pth"),
                                     conf=0.25, num_classes=3),
     "mobile_rfdetr": RFDetrBackend("mobile_rfdetr", os.path.join(MODELS_DIR, "mobile_rfdetr.pth"),
