@@ -182,8 +182,8 @@ _COOLDOWN_DEFAULTS = {
     "phone_tablet": 90,
     "proximity_cubicle": 120,
     "tablet":     0,      # one alert per missing desk tablet, at the check
-    "chair_seat": 0,      # Frequent Chair Exit: the module decides itself (count every 30 s while away)
-    "missing_candidate": 0,   # Missing Candidate: one alert per absence of 5 min; the module decides itself
+    "chair_seat": 120,    # Frequent Chair Exit: the next count of a still-empty seat after this (the Frequency)
+    "missing_candidate": 0,   # Missing Candidate: one alert 5 min after the first detection; the module decides
     "strongroom": 180,
     "qp_box":     240,
     "blind_spot": 180,
