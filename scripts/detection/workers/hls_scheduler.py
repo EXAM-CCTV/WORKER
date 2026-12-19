@@ -201,7 +201,9 @@ def run_hls_cameras(configs, stop_event, camera_fn, *, label="HLS",
     if force_persistent or not HLS_RR_ENABLED or len(configs) <= pool:
         logger.info("[%s] %d HLS cameras, persistent capture (pool=%d)",
                     label, len(configs), pool)
-        with ThreadPoolExecutor(max_workers=min(pool, len(configs))) as executor:
+        # A held-open camera keeps its thread for the whole run: one thread per camera, or the cameras past the pool
+        # size never start (19 Dec 2026: 30 cameras, pool 16 -> 14 cameras never opened).
+        with ThreadPoolExecutor(max_workers=max(len(configs), 1)) as executor:
             for cfg in configs:
                 executor.submit(camera_fn, cfg, stop_event, *extra_args)
                 if HLS_RR_STAGGER:

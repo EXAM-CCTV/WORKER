@@ -429,3 +429,27 @@ def test_missing_candidate_registered_everywhere():
     assert P._session_group("missing_candidate") == "chair_seat" and "missing_candidate" in P._SELF_PACED
     assert P._hls_hold_open([{"enabled_scripts": ["missing_candidate"]}])
     assert MC.wants is M.wants
+
+
+def test_force_persistent_opens_every_camera_beyond_the_pool(monkeypatch):
+    """Held-open cameras never give their thread back: all of them must start, not only the first pool-size ones."""
+    import threading
+    import time as _t
+    from workers import hls_scheduler as H
+    monkeypatch.setattr(H, "HLS_RR_POOL_SIZE", 2)
+    started, stop = set(), threading.Event()
+
+    def cam(cfg, stop_event, *a, **kw):
+        started.add(cfg["id"])
+        stop_event.wait(5)
+
+    th = threading.Thread(target=H.run_hls_cameras, args=([{"id": i} for i in range(5)], stop, cam),
+                          kwargs={"force_persistent": True}, daemon=True)
+    th.start()
+    deadline = _t.time() + 3
+    while len(started) < 5 and _t.time() < deadline:
+        _t.sleep(0.05)
+    seen = set(started)                  # before releasing them: a queued camera would start once one returns
+    stop.set()
+    th.join(5)
+    assert seen == set(range(5))
