@@ -229,7 +229,7 @@ GST_PIPELINE_TEMPLATE = os.environ.get(
 # Dec 2026: tablet too - it registers the desk tablets from a frame every 5 s at the start of the exam and checks them
 # over a 1-min burst at the end (tablet_det.wants() picks the frames; the rest are not run through the model).
 # Dec 2026: chair_seat too - its seat-exit timer needs a frame every few seconds (chair_seat_det.wants() picks them).
-CONTINUOUS_SCRIPTS = {s.strip() for s in os.environ.get("CONTINUOUS_SCRIPTS", "monitor_tamper,tablet,chair_seat").split(",")
+CONTINUOUS_SCRIPTS = {s.strip() for s in os.environ.get("CONTINUOUS_SCRIPTS", "monitor_tamper,tablet,chair_seat,missing_candidate").split(",")
                       if s.strip()}
 
 # 27 Nov 2026: PROXIMITY_ENGINE=cubicle (unified_detector -> proximity_cubicle_det.py, cubicle_proximity/). Its
@@ -272,9 +272,11 @@ TABLET_PROCS  = max(int(os.environ.get("TABLET_PROCS", "1")), 1)
 # frame every CHAIR_SEAT_STEP_S and chair_seat_det.wants() keeps the ones it needs (a seat sample every 2 s, a chair
 # sample every 5 s). Elsewhere it runs in the main unified worker on the continuous feed (CONTINUOUS_SCRIPTS).
 CHAIR_SEAT_STEP_S = float(os.environ.get("CHAIR_SEAT_STEP_S", "1"))
+# 19 Dec 2026: Frequent Chair Exit (chair_seat) and Missing Candidate share chair_seat_det's per-camera seat tracker.
+SEAT_SCRIPTS = ("chair_seat", "missing_candidate")
 # HLS jobs: above HLS_RR_POOL_SIZE cameras the capture rotates (open, burst, release), leaving each camera unseen
 # for minutes; analytics listed here time their rules in seconds, so a job that has one holds its cameras open.
-HLS_HOLD_OPEN_SCRIPTS = {s.strip() for s in os.environ.get("HLS_HOLD_OPEN_SCRIPTS", "chair_seat").split(",") if s.strip()}
+HLS_HOLD_OPEN_SCRIPTS = {s.strip() for s in os.environ.get("HLS_HOLD_OPEN_SCRIPTS", "chair_seat,missing_candidate").split(",") if s.strip()}
 
 
 def _hls_hold_open(cfgs):
@@ -1450,7 +1452,7 @@ def _session_group(script):
         return "phone"
     if script == "tablet":
         return "tablet"
-    if script == "chair_seat":
+    if script in SEAT_SCRIPTS:                    # one seat tracker per camera: same detector process
         return "chair_seat"
     if script == "monitor_tamper":
         return "monitor"
@@ -1481,7 +1483,7 @@ def _session_interval(script, freq):
         return 1.0 / CUBICLE_FPS                 # continuous feed: the cubicle rules are timed in seconds
     if script == "tablet":
         return TABLET_STEP_S                     # tablet_det.wants() then keeps only the frames it needs
-    if script == "chair_seat":
+    if script in SEAT_SCRIPTS:
         return CHAIR_SEAT_STEP_S                 # chair_seat_det.wants() then keeps only the frames it needs
     try:
         f = float(freq) if freq else 120.0
@@ -1773,7 +1775,7 @@ _SESSION_GROUPS = ("person", "phone", "monitor", "cubicle", "tablet", "chair_sea
 # Analytics with a continuous feed that must never be held after an alert (the cubicle rules need every frame).
 _CUBICLE_SET = set(CUBICLE_CODES)
 # Analytics that keep per-camera state over the shift and pick their own frames: no hold, no confirm frames.
-_SELF_PACED = {"tablet", "chair_seat"}
+_SELF_PACED = {"tablet", "chair_seat", "missing_candidate"}
 
 
 def run_rtsp_session(exam_id, shift_id):
@@ -2170,7 +2172,7 @@ def run_rtsp_pipeline(camera_group, max_concurrent=MAX_CONCURRENT, unified=None)
     if PROXIMITY_CUBICLE and not unified and "proximity" in unique_scripts:
         logger.warning("PROXIMITY_ENGINE=cubicle needs UNIFIED_DETECTOR=1; proximity runs the per-script "
                        "close_proximity worker on this run")
-    _unified_only = {"phone_tablet", "proximity_cubicle", "tablet", "chair_seat"} & set(unique_scripts)
+    _unified_only = {"phone_tablet", "proximity_cubicle", "tablet", "chair_seat", "missing_candidate"} & set(unique_scripts)
     if _unified_only and not unified:
         logger.error(f"{sorted(_unified_only)} run only with UNIFIED_DETECTOR=1 - NOT running them on this run")
 
@@ -2615,8 +2617,8 @@ UNIFIED_SCRIPTS = {
     # Dec 2026 (Tablet-Integration), unified-only too: phone for tablet exams, the cubicle proximity system chosen
     # per exam, and the exam-tablet audit.
     "phone_tablet", "proximity_cubicle", "tablet",
-    # Dec 2026: Chair-Seat (seat exit + chair rolled out), unified-only.
-    "chair_seat",
+    # Dec 2026: Frequent Chair Exit (chair_seat) and Missing Candidate, one seat tracker, unified-only.
+    "chair_seat", "missing_candidate",
 }
 
 # A visit opens the stream, grabs a short burst and releases. RTSP bursts 2
@@ -3027,7 +3029,7 @@ def _hls_capture_supervisor(configs, reload_fn, stop_event, unified_queue, side_
 
 def run_hls_pipeline(camera_group, reload_fn=None, job_scripts=None):
     if not (UNIFIED_DETECTOR and UNIFIED_HLS):
-        _unified_only = ({"phone_tablet", "proximity_cubicle", "tablet", "chair_seat"}
+        _unified_only = ({"phone_tablet", "proximity_cubicle", "tablet", "chair_seat", "missing_candidate"}
                          & {c.get("script_code") for c in camera_group})
         if _unified_only:
             logger.error(f"{sorted(_unified_only)} run only with UNIFIED_DETECTOR=1 and UNIFIED_HLS=1 - NOT running "
