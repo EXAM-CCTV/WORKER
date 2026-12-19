@@ -686,6 +686,19 @@ class HLSPipeCapture:
             self._opened = False
             return False, None
 
+    def grab(self):
+        """cv2.VideoCapture.grab() compatibility (19 Dec 2026): the held-open HLS capture
+        (master_pipeline._hls_unified_persistent) calls grab() then retrieve(); without them every frame raised
+        AttributeError there and no frame reached the detector. The pipe must be drained frame by frame anyway,
+        so grab() reads the next frame and retrieve() hands it out."""
+        ok, frame = self.read()
+        self._grabbed = frame if ok else None
+        return ok
+
+    def retrieve(self):
+        frame, self._grabbed = getattr(self, "_grabbed", None), None
+        return (frame is not None), frame
+
     def release(self):
         self._opened = False
         try:

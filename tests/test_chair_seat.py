@@ -263,3 +263,50 @@ def test_row_lines_found_by_channel_code():
         json.dump({"rows": ROWS}, f)
     assert M._rows_for("8812_555001", "555001") == ROWS
     assert M._rows_for("8812_555002", "555002") is None
+
+
+def test_hls_jobs_with_chair_seat_hold_their_cameras_open():
+    from pipeline import master_pipeline as P
+    assert P._hls_hold_open([{"enabled_scripts": ["phone"]}, {"enabled_scripts": ["chair_seat", "phone"]}])
+    assert not P._hls_hold_open([{"enabled_scripts": ["phone", "tablet"]}])   # other jobs: unchanged
+
+
+def test_scheduler_force_persistent(monkeypatch):
+    import threading
+    from workers import hls_scheduler as H
+    monkeypatch.setattr(H, "HLS_RR_POOL_SIZE", 2)
+    seen, stop = [], threading.Event()
+
+    def cam(cfg, stop_event, *a, **kw):
+        seen.append(("state" in kw, cfg["id"]))     # persistent calls never get a round-robin state
+        stop.set()
+
+    H.run_hls_cameras([{"id": i} for i in range(5)], stop, cam, force_persistent=True)
+    assert seen and all(not has_state for has_state, _ in seen)
+
+
+def test_row_lines_scaled_to_the_frame():
+    import json
+    os.makedirs(M.ROWS_DIR, exist_ok=True)
+    with open(os.path.join(M.ROWS_DIR, "555003.json"), "w") as f:
+        json.dump({"width": 640, "height": 480, "rows": [{"name": "A", "points": [[100, 200], [300, 240]],
+                                                          "behind": "down"}]}, f)
+    rows = M._rows_for("x_555003", "555003", (720, 1280, 3))
+    assert rows[0]["points"] == [[310.0, 300.0], [610.0, 360.0]]          # 640x480 fitted in 1280x720: x1.5, +160 px
+    same_aspect = M._rows_for("x_555003", "555003", (960, 1280, 3))[0]["points"]
+    assert same_aspect == [[200.0, 400.0], [600.0, 480.0]]
+    assert M._rows_for("x_555003", "555003", (480, 640, 3))[0]["points"] == [[100, 200], [300, 240]]
+
+
+def test_hls_pipe_capture_has_grab_and_retrieve():
+    """master_pipeline._hls_unified_persistent calls grab()/retrieve() on whatever open_hls_stream returns."""
+    import sys
+    sys.path.insert(0, os.path.join(DET, "tcs"))
+    import tcs_hls_utils as T
+    cap = T.HLSPipeCapture.__new__(T.HLSPipeCapture)
+    frames = iter([(True, FRAME), (False, None)])
+    cap.read = lambda: next(frames)
+    assert cap.grab() is True
+    ok, f = cap.retrieve()
+    assert ok and f is FRAME and cap.retrieve() == (False, None)
+    assert cap.grab() is False
