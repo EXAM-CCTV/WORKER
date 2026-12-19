@@ -1,0 +1,265 @@
+"""Chair-Seat analytic (chair_seat_det.py + chair_seat/): rule tests with made-up detections, no models, no video.
+
+The scenarios are the Chair-Analytics prototype's own tests (seat_occupancy/test_engine.py, test_lines.py), run here
+through the worker's code: the seat scenarios go through chair_seat_det.evaluate exactly as unified_detector calls it
+(a frame only when wants() asks for one), so calibration, sampling, gap handling and alert pictures are covered.
+"""
+import os
+import sys
+import tempfile
+
+import numpy as np
+import pytest
+
+DET = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "scripts", "detection")
+sys.path.insert(0, DET)
+
+os.environ.setdefault("CHAIR_SEAT_CONFIG_DIR", tempfile.mkdtemp())
+
+import chair_seat_det as M  # noqa: E402
+from chair_seat import chair_lines as L  # noqa: E402
+from chair_seat.seat_engine import match  # noqa: E402
+from chair_seat.seat_presence import near  # noqa: E402
+
+A, B = [100, 100, 200, 250], [210, 100, 310, 250]
+FRAME = np.full((400, 500, 3), 40, np.uint8)
+T0 = 1_800_000_000.0
+
+
+class Models:
+    def __init__(self, persons=None, chairs=None):
+        self._p, self._c = persons or (lambda t: []), chairs or (lambda t: [])
+        self.t = None
+
+    def persons(self, frame):
+        return self._p(self.t)
+
+    def chairs(self, frame):
+        return self._c(self.t)
+
+
+def run(sitting_at, until, persons=None, unsure_at=None, gaps=(), key="9001", chairs=None, rows=None):
+    """Drive one camera through evaluate(). sitting_at(t) -> sitting boxes at t seconds after the start.
+    gaps: [(from, to)] seconds with no frames at all. Returns (alerts, state)."""
+    state, models, alerts = {}, Models(persons, chairs), []
+    state["report_to"] = dict(device_id="dev", camera_no=key, exam_id="1", shift_id="1", source_type="RTSP")
+    if rows is not None:
+        os.makedirs(M.ROWS_DIR, exist_ok=True)
+        import json
+        with open(os.path.join(M.ROWS_DIR, f"dev_{key}.json"), "w") as f:
+            json.dump({"rows": rows}, f)
+    M._due.pop(f"dev_{key}", None)
+    t = 0.0
+    while t <= until:
+        if not any(a <= t < b for a, b in gaps) and M.wants(f"dev_{key}", T0 + t):
+            models.t = t
+            res = dict(frame=FRAME, sitting=sitting_at(t), unsure=(unsure_at(t) if unsure_at else []),
+                       models=models, damaged=False)
+            alerts += M.evaluate(res, FRAME, state, T0 + t, f"dev_{key}", 0, "exam1_shift1")
+        t += 1.0
+    return alerts, state["chair_seat"]
+
+
+CAL = M.CALIB_S + 5                     # first second after calibration
+
+
+def seq(*parts):
+    """parts: (seconds, boxes) after calibration; the seat is occupied during calibration."""
+    def at(t):
+        if t < CAL:
+            return [A]
+        t -= CAL
+        for secs, boxes in parts:
+            if t < secs:
+                return boxes
+            t -= secs
+        return parts[-1][1]
+    return at, CAL + sum(s for s, _ in parts)
+
+
+def exits(alerts):
+    return [a for a in alerts if a[1] == "seat_exit"]
+
+
+SIT, GONE = [A], []
+
+
+@pytest.mark.parametrize("name,parts,want", [
+    ("stays seated", [(120, SIT)], 0),
+    ("short detector drop-outs", [(30, SIT), (8, GONE), (20, SIT), (15, GONE), (20, SIT)], 0),
+    ("one departure, counted once", [(30, SIT), (120, GONE)], 1),
+    ("return does not add", [(30, SIT), (40, GONE), (30, SIT)], 1),
+    ("three departures", [(30, SIT)] + [(40, GONE), (30, SIT)] * 3, 3),
+    ("flicker while empty is not a return", [(30, SIT), (40, GONE), (2, SIT), (40, GONE)], 1),
+    ("sitter elsewhere does not fill the seat", [(30, SIT), (40, [[350, 100, 450, 250]])], 1),
+])
+def test_seat_rules(name, parts, want):
+    at, until = seq(*parts)
+    alerts, st = run(at, until, key=name.replace(" ", "")[:20])
+    assert len(st["seats"]) == 1, "the seat is found by calibration"
+    assert len(exits(alerts)) == want, name
+
+
+def test_unsure_box_keeps_the_seat():
+    at, until = seq((30, SIT), (60, GONE))
+    alerts, _ = run(at, until, unsure_at=lambda t: [A] if t >= CAL + 30 else [], key="unsure")
+    assert exits(alerts) == []
+
+
+def test_lost_video_is_not_an_empty_seat():
+    at, until = seq((30, SIT), (10, GONE), (120, GONE), (10, GONE), (20, SIT))
+    alerts, st = run(at, until, gaps=[(CAL + 40, CAL + 160)], key="gap")
+    assert exits(alerts) == [] and st["gaps"] >= 1
+
+
+def test_someone_still_at_the_seat_holds_the_exit():
+    at, until = seq((30, SIT), (90, GONE))
+    alerts, st = run(at, until, persons=lambda t: [A], key="held")
+    assert exits(alerts) == [] and st["held"] == 1
+
+
+def test_person_walks_away_later_exit_is_delayed_not_lost():
+    at, until = seq((30, SIT), (120, GONE))
+    alerts, st = run(at, until, persons=lambda t: [A] if t < CAL + 60 else [], key="later")
+    assert len(exits(alerts)) == 1 and st["held"] == 1
+
+
+def test_seat_exit_alert_picture_and_event():
+    at, until = seq((30, SIT), (60, GONE))
+    alerts, _ = run(at, until, key="pic")
+    (img, kind, extra), = alerts
+    assert kind == "seat_exit" and extra == {"issue": "seat_exit"}
+    assert img.ndim == 3 and img.shape[1] == 1920 and img.shape[0] > 700
+
+
+def test_no_seat_no_alert_and_sampling():
+    alerts, st = run(lambda t: [], 400, key="empty")
+    assert alerts == [] and st["seats"] == []
+    # calibration every 5 s, then one frame every SAMPLE_S
+    assert st["frames"] == pytest.approx((400 - CAL) / M.SAMPLE_S, abs=3)
+
+
+def test_session_change_recalibrates():
+    state = {"report_to": dict(device_id="dev", camera_no="7", exam_id="1", shift_id="1")}
+    res = dict(frame=FRAME, sitting=[A], unsure=[], models=Models(), damaged=False)
+    M.evaluate(res, FRAME, state, T0, "dev_7", 0, "exam1_shift1")
+    first = state["chair_seat"]
+    M.evaluate(res, FRAME, state, T0 + 1, "dev_7", 0, "exam1_shift2")
+    assert state["chair_seat"] is not first and state["chair_seat"]["phase"] == "calibrate"
+
+
+def test_damaged_frame_is_skipped():
+    state = {"report_to": dict(device_id="dev", camera_no="8", exam_id="1", shift_id="1")}
+    assert M.evaluate(dict(damaged=True), FRAME, state, T0, "dev_8", 0, "s") == []
+    assert state["chair_seat"]["frames"] == 0 and state["chair_seat"]["cal_boxes"] == []
+
+
+def test_one_detection_fills_one_seat_and_presence_filters():
+    assert len(match([A, B], [[150, 100, 260, 250]])) == 1
+    assert near(A, [[400, 100, 500, 250]]) == [] and near(A, [B], taken=[B]) == []
+
+
+# ---- chair rolled out (SlotWatch), the prototype's test_lines.py -------------------------------------------------
+ROWS = [{"name": "A", "p1": [0, 600], "p2": [1000, 600], "behind": "down"}]
+
+
+def chair(top, x=500, bottom=None):
+    return [x - 50, top, x + 50, bottom or top + 160]
+
+
+BASE = [chair(400, x=300), chair(400, x=500), chair(400, x=700)]
+
+
+def roll(top, x=500):
+    return [chair(400, x=300), chair(top, x=x), chair(400, x=700)]
+
+
+def slot_play(steps, seated=True):
+    w, out, t = L.SlotWatch(), 0, 0.0
+    for _ in range(40):
+        out += len(w.update(t, BASE, BASE if seated else [], ROWS, 1000))
+        t += 5.0
+    for seconds, chairs in steps:
+        for _ in range(int(seconds / 5)):
+            out += len(w.update(t, chairs, chairs if seated else [], ROWS, 1000))
+            t += 5.0
+    return out
+
+
+@pytest.mark.parametrize("name,steps,seated,want", [
+    ("all at the desk", [(300, BASE)], True, 0),
+    ("rolled out and stays", [(120, roll(480))], True, 1),
+    ("small shift", [(200, roll(430))], True, 0),
+    ("rolls back and forth", [(15, roll(480)), (15, BASE)] * 6, True, 0),
+    ("empty chair rolled out", [(120, roll(480))], False, 0),
+    ("half-hidden chair", [(120, [chair(400, x=300), [450, 480, 550, 520], chair(400, x=700)])], True, 0),
+    ("neighbour chair still in the slot",
+     [(120, [chair(400, x=300), chair(480, x=500), chair(400, x=520), chair(400, x=700)])], True, 0),
+    ("out, back, out again", [(60, roll(480)), (60, BASE), (60, roll(480))], True, 2),
+    ("pushed towards the desk", [(120, roll(320))], True, 0),
+])
+def test_slot_rules(name, steps, seated, want):
+    assert slot_play(steps, seated) == want, name
+
+
+def test_chair_check_through_the_module():
+    """Row lines for the camera switch the chair check on; a seated chair rolled out raises one chair_moved alert."""
+    frame_chairs = lambda t: BASE if t < 300 else roll(480)            # noqa: E731
+    big = np.full((1000, 1000, 3), 40, np.uint8)
+    global FRAME
+    keep, FRAME = FRAME, big
+    try:
+        alerts, st = run(lambda t: frame_chairs(t), 420, key="chairs", chairs=frame_chairs, rows=ROWS)
+    finally:
+        FRAME = keep
+    moved = [a for a in alerts if a[1] == "chair_moved"]
+    assert st["watch"] is not None and len(moved) == 1 and moved[0][2] == {"issue": "chair_moved"}
+
+
+def test_no_row_lines_no_chair_check():
+    _, st = run(lambda t: [A], 30, key="norows")
+    assert st["watch"] is None
+
+
+# ---- wiring ------------------------------------------------------------------------------------------------------
+def test_registered_everywhere():
+    import unified_detector as U
+    assert U.model_for("chair_seat") == "chair_seat"
+    assert "chair_seat" in U.EVALUATORS and hasattr(U.EVALUATORS["chair_seat"], "flush")
+    assert U.STATEFUL_SPEC["chair_seat"] == ("chair_seat_det", "chair_seat_detection")
+    assert U.COOLDOWNS["chair_seat"] == 0
+    from detection_models import BACKENDS, ChairSeatBackend
+    assert isinstance(BACKENDS["chair_seat"], ChairSeatBackend)
+    from pipeline import master_pipeline as P
+    assert "chair_seat" in P.UNIFIED_SCRIPTS and "chair_seat" in P.CONTINUOUS_SCRIPTS
+    assert P._session_group("chair_seat") == "chair_seat" and "chair_seat" in P._SESSION_GROUPS
+    assert P._session_interval("chair_seat", 5) == P.CHAIR_SEAT_STEP_S
+    # existing analytics keep their groups
+    assert [P._session_group(s) for s in ("tablet", "phone", "monitor_tamper", "crowd", "proximity_cubicle")] == \
+        ["tablet", "phone", "monitor", "person", "cubicle"]
+
+
+def test_two_frames_of_one_camera_in_one_batch_keep_the_sample_spacing():
+    """unified_detector asks wants() for a whole batch first: a second frame 1 s later must not be a seat sample."""
+    state = {"report_to": dict(device_id="dev", camera_no="11", exam_id="1", shift_id="1")}
+    res = dict(frame=FRAME, sitting=[A], unsure=[], models=Models(), damaged=False)
+    t = 0.0
+    while t <= CAL:
+        M.evaluate(res, FRAME, state, T0 + t, "dev_11", 0, "s")
+        t += 5.0
+    st = state["chair_seat"]
+    assert st["phase"] == "monitor"
+    n = st["frames"]
+    M.evaluate(res, FRAME, state, T0 + t, "dev_11", 0, "s")
+    M.evaluate(res, FRAME, state, T0 + t + 1, "dev_11", 0, "s")
+    assert st["frames"] == n + 1
+
+
+def test_row_lines_found_by_channel_code():
+    """HLS: the packet's device id is the camera row id; row files are named by the channel code."""
+    import json
+    os.makedirs(M.ROWS_DIR, exist_ok=True)
+    with open(os.path.join(M.ROWS_DIR, "555001.json"), "w") as f:
+        json.dump({"rows": ROWS}, f)
+    assert M._rows_for("8812_555001", "555001") == ROWS
+    assert M._rows_for("8812_555002", "555002") is None

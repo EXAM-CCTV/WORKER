@@ -508,7 +508,7 @@ _RTSP_SCRIPT_PREFIXES = {
     "tampering", "violation", "entry_exit", "server_room", "blind_spot",
     "zero_person", "detection", "crowd_zero", "crowd_five", "blindspot",
     "crowd_biometric", "strongroom", "qp_box", "improper_furniture",
-    "monitor_tamper", "crowd_five_invigilator", "tablet",
+    "monitor_tamper", "crowd_five_invigilator", "tablet", "chair_seat",
 }
 
 
@@ -1633,6 +1633,7 @@ DETECTION_FOLDERS = {
     "furniture":        "improper_furniture_detection",
     "monitor_tamper":   "monitor_tamper_detection",
     "tablet":           "tablet_detection",
+    "chair_seat":       "chair_seat_detection",
     "crowd_five_invigilator": "crowd_five_invigilator_detection",
     "vision":           "scene_classification",
 }
@@ -1656,6 +1657,7 @@ DETECTION_LABELS = {
     "furniture":        "Improper Furniture",
     "monitor_tamper":   "Monitor Tampering",
     "tablet":           "Tablet Missing",
+    "chair_seat":       "Chair-Seat Analytics",
     "crowd_five_invigilator": "Crowd < 5 + Invigilator Static",
     "vision":           "Scene Classification",
 }
