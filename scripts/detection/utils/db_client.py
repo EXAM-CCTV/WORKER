@@ -559,7 +559,9 @@ def get_hls_cameras(exam_id: int, shift_id: int, exam_date: str) -> list:
         conn = _get_connection()
         with conn:
             with conn.cursor() as cur:
-                rows = _fetch_hls(cur, sql, params, exam_date, shift_id)
+                _asg = _assigned_clause(cur, exam_id, exam_date, shift_id, "HLS")
+                rows = (_fetch_hls(cur, sql + _asg[0], [*params, *_asg[1]], exam_date, shift_id) if _asg
+                        else _fetch_hls(cur, sql, params, exam_date, shift_id))
 
                 # Apply camera distribution filter for horizontal scaling
                 try:
@@ -574,14 +576,14 @@ def get_hls_cameras(exam_id: int, shift_id: int, exam_date: str) -> list:
                             sys.path.append(root_dir)
                         from app.camera_distributor import filter_cameras
 
-                    rows = filter_cameras(rows)
+                    rows = rows if _asg else filter_cameras(rows)
                 except Exception as e:
                     logger.warning(f"Failed to apply camera distribution filter: {e}")
                     # If distributor not available, return all cameras (single-node mode)
                     pass
 
                 logger.info(
-                    f"[DB] Loaded {len(rows)} HLS cameras "
+                    f"[DB] Loaded {len(rows)} HLS cameras {'(stored assignment) ' if _asg else ''}"
                     f"(exam_id={exam_id}, shift_id={shift_id}, date={exam_date})"
                 )
                 return rows
@@ -619,7 +621,9 @@ def get_hls_cameras_accessible(exam_id: int, shift_id: int, exam_date: str) -> l
         conn = _get_connection()
         with conn:
             with conn.cursor() as cur:
-                rows = _fetch_hls(cur, sql, params, exam_date, shift_id)
+                _asg = _assigned_clause(cur, exam_id, exam_date, shift_id, "HLS")
+                rows = (_fetch_hls(cur, sql + _asg[0], [*params, *_asg[1]], exam_date, shift_id) if _asg
+                        else _fetch_hls(cur, sql, params, exam_date, shift_id))
                 
                 # Apply camera distribution filter for horizontal scaling
                 try:
@@ -634,14 +638,14 @@ def get_hls_cameras_accessible(exam_id: int, shift_id: int, exam_date: str) -> l
                             sys.path.append(root_dir)
                         from app.camera_distributor import filter_cameras
                     
-                    rows = filter_cameras(rows)
+                    rows = rows if _asg else filter_cameras(rows)
                 except Exception as e:
                     logger.warning(f"Failed to apply camera distribution filter: {e}")
                     # If distributor not available, return all cameras (single-node mode)
                     pass
                 
                 logger.info(
-                    f"[DB] Loaded {len(rows)} ACCESSIBLE HLS cameras "
+                    f"[DB] Loaded {len(rows)} ACCESSIBLE HLS cameras {'(stored assignment) ' if _asg else ''}"
                     f"(exam_id={exam_id}, shift_id={shift_id}, date={exam_date})"
                 )
                 return rows
@@ -756,7 +760,29 @@ def _rtsp_schedule_sql(date, shift_id):
     return sql, (date, shift_id, date, shift_id)
 
 
-def _fetch_rtsp(cur, base_sql: str, exam_id: int, order_by: str = "ORDER BY id"):
+# ── Exam -> worker stored assignment (app/fleet_assign.py, FLEET_ASSIGNED=1) ─────────────────
+def _assigned_clause(cur, exam_id, exam_date, shift_id, link_type):
+    """(sql, params) limiting the camera SELECT to the rows stored for THIS worker, or None
+    (feature off / slot without an assignment) -> the old hash split applies."""
+    if os.environ.get("FLEET_ASSIGNED", "0").strip().lower() not in ("1", "true", "yes", "on"):
+        return None
+    try:
+        try:
+            from app.fleet_assign import assigned_clause
+        except ImportError:
+            import sys
+            from pathlib import Path
+            root_dir = str(Path(__file__).resolve().parents[3])
+            if root_dir not in sys.path:
+                sys.path.append(root_dir)
+            from app.fleet_assign import assigned_clause
+        return assigned_clause(cur, exam_id, exam_date, shift_id, link_type)
+    except Exception as e:
+        logger.warning(f"[DB] stored assignment lookup failed ({e}) — hash split used")
+        return None
+
+
+def _fetch_rtsp(cur, base_sql: str, exam_id: int, order_by: str = "ORDER BY id", extra_params=()):
     """
     Run an RTSP camera SELECT (ending before ORDER BY) with the schedule restriction. If the
     schedule tables do not exist yet (migration 046 not applied) fall back to the old,
@@ -766,7 +792,7 @@ def _fetch_rtsp(cur, base_sql: str, exam_id: int, order_by: str = "ORDER BY id")
     sched_sql, sched_params = _rtsp_schedule_sql(date, shift_id)
     if sched_sql:
         try:
-            cur.execute(f"{base_sql} {sched_sql} {order_by}", (exam_id, *sched_params))
+            cur.execute(f"{base_sql} {sched_sql} {order_by}", (exam_id, *extra_params, *sched_params))
             return cur.fetchall()
         except pymysql.err.ProgrammingError as e:
             if e.args and e.args[0] == 1146:       # table doesn't exist
@@ -776,7 +802,7 @@ def _fetch_rtsp(cur, base_sql: str, exam_id: int, order_by: str = "ORDER BY id")
         except Exception as e:
             # Any other failure (e.g. a collation mismatch) must not leave the run with 0 cameras.
             logger.error(f"[DB] exam schedule filter failed ({e}) — no schedule filter applied")
-    cur.execute(f"{base_sql} {order_by}", (exam_id,))
+    cur.execute(f"{base_sql} {order_by}", (exam_id, *extra_params))
     return cur.fetchall()
 
 
@@ -834,7 +860,10 @@ def get_rtsp_cameras(exam_id: int) -> list:
         conn = _get_connection()
         with conn:
             with conn.cursor() as cur:
-                rows = _fetch_rtsp(cur, sql, exam_id)
+                _slot_date, _slot_shift = _run_slot()
+                _asg = _assigned_clause(cur, exam_id, _slot_date, _slot_shift, "RTSP")
+                rows = (_fetch_rtsp(cur, sql + _asg[0], exam_id, extra_params=_asg[1]) if _asg
+                        else _fetch_rtsp(cur, sql, exam_id))
                 
                 # Apply camera distribution filter for horizontal scaling
                 try:
@@ -847,12 +876,12 @@ def get_rtsp_cameras(exam_id: int) -> list:
                         if root_dir not in sys.path:
                             sys.path.append(root_dir)
                         from app.camera_distributor import filter_cameras
-                    rows = filter_cameras(rows)
+                    rows = rows if _asg else filter_cameras(rows)
                 except Exception as e:
                     logger.warning(f"Failed to apply camera distribution filter: {e}")
 
                 logger.info(
-                    f"[DB] Loaded {len(rows)} RTSP cameras "
+                    f"[DB] Loaded {len(rows)} RTSP cameras {'(stored assignment) ' if _asg else ''}"
                     f"(exam_id={exam_id})"
                 )
                 return rows
@@ -886,7 +915,10 @@ def get_rtsp_cameras_accessible(exam_id: int) -> list:
         conn = _get_connection()
         with conn:
             with conn.cursor() as cur:
-                rows = _fetch_rtsp(cur, sql, exam_id)
+                _slot_date, _slot_shift = _run_slot()
+                _asg = _assigned_clause(cur, exam_id, _slot_date, _slot_shift, "RTSP")
+                rows = (_fetch_rtsp(cur, sql + _asg[0], exam_id, extra_params=_asg[1]) if _asg
+                        else _fetch_rtsp(cur, sql, exam_id))
                 
                 # Apply camera distribution filter for horizontal scaling
                 try:
@@ -899,12 +931,12 @@ def get_rtsp_cameras_accessible(exam_id: int) -> list:
                         if root_dir not in sys.path:
                             sys.path.append(root_dir)
                         from app.camera_distributor import filter_cameras
-                    rows = filter_cameras(rows)
+                    rows = rows if _asg else filter_cameras(rows)
                 except Exception as e:
                     logger.warning(f"Failed to apply camera distribution filter: {e}")
 
                 logger.info(
-                    f"[DB] Loaded {len(rows)} ACCESSIBLE RTSP cameras "
+                    f"[DB] Loaded {len(rows)} ACCESSIBLE RTSP cameras {'(stored assignment) ' if _asg else ''}"
                     f"(exam_id={exam_id})"
                 )
                 return rows

@@ -110,9 +110,13 @@ Writes are **ADMIN** only; reads are ADMIN/OPERATOR. Errors are always JSON: `{ 
 | `GET /worker-db/server-room-thresholds?exam_id=` | worker read (worker key) |
 | `GET /worker-db/cameras?link_type=rtsp&exam_id=&exam_date=&shift_id=` | now applies the schedule; also returns `manually_verified` |
 
-Every upload is checked and replaced in one transaction:
+Every upload is checked and written in one transaction:
 - with errors → **422** and nothing is written;
 - `dry_run=1` → the same checks, nothing written.
+
+**Centre schedule merges (since 22 Dec 2026).** Each (centre, date, shift) cell in the sheet is inserted or updated. All other rows of the exam stay as they are: other dates, other shifts, and centres that aren't in the sheet. Nothing is deleted. The preview says how many entries are new, changed or unchanged. **Clear** on the Exams page still empties the whole centre schedule.
+
+A column for a shift without a number is matched to the exam's shift by name. For example, "21-Dec-2026 Pwd shift" or "Date 21st Dec 2026 PWD Shift (15:00 to 15:40)" maps to the shift "PWD Shift". A column that matches no shift is an error; before this change it was dropped without a word. A column with a date but no shift gives a warning. Export writes such shifts under their name, so an exported sheet uploads back into the same shift. The exam-level schedule and the server-room thresholds still replace on upload and still read only "Shift <n>" columns.
 
 ---
 

@@ -39,11 +39,14 @@ copied=0
 while [ "$(date +%s)" -lt "$end" ]; do
   last=$(cat "$MARK"); upto=$(( $(date +%s) - 1 ))      # files untouched for >= 1 s are complete
   if [ "$upto" -gt "$last" ]; then
-    list=$(cd "$SRC" && find . -type f -newermt "@$last" ! -newermt "@$upto" \
+    list=$(cd "$SRC" && find . \( -path ./clip_recordings -o -path ./clip_cache \) -prune -o \
+             -type f -newermt "@$last" ! -newermt "@$upto" \
              ! -path './uptime_frames/*' ! -path './classification_frames/uptime/*' ! -name '*.fetch-*' \
              ! -path './monitor_tamper_homes/*' ! -path './monitor_tamper_frames/*' ! -path './monitor_tamper_alerts/*' ! -path './shift_frames/*' \
-             ! -path './*_state/*' ! -path './proximity_repeat/*' ! -path './tablet_detection/registry/*' 2>/dev/null)
-    # (worker-side state - tamper home spots, tracker state, tablet desk registry - is read only on the worker)
+             ! -path './*_state/*' ! -path './proximity_repeat/*' ! -path './tablet_detection/registry/*' \
+             -print 2>/dev/null)
+    # (worker-side state - tamper home spots, tracker state, tablet desk registry - is read only on the worker;
+    #  clip_recordings = 1-minute video chunks, kept on the worker (pruned: never scanned, never sent to main))
     if [ -n "$list" ]; then
       n=$(printf '%s\n' "$list" | wc -l)
       printf '%s\n' "$list" | rsync -rlW --no-owner --no-group --files-from=- "$SRC/" "$DEST/" 2>>"$STATE/errors.log"

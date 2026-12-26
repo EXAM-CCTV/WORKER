@@ -1,0 +1,5 @@
+{
+  "54": {"entry_exit": 20, "crowd_five": 20, "monitor_tamper": 10, "invigilator": 50},
+  "57": {"entry_exit": 20, "blind_spot": 20},
+  "58": {"blind_spot": 20}
+}

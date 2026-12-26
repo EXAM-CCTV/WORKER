@@ -497,6 +497,9 @@ class ScriptRunner:
         "phone_tablet",
         "proximity_cubicle",
         "tablet",
+        # Dec 2026: frisking - Podium Identification and HHMD Identification (one YOLOE look, frisk_det.py)
+        "podium",
+        "hhmd",
         # Dec 2026: Frequent Chair Exit (chair_seat) and Missing Candidate (same seat tracker)
         "chair_seat",
         "missing_candidate",

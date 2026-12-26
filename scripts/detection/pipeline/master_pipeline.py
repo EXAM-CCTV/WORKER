@@ -185,7 +185,8 @@ def get_worker_info(analytic_name, mode="rtsp"):
 
 
 # ================= CAMERA LOADER (DB-driven) =================
-from utils.camera_loader import load_all_pending_cameras, load_cameras_for_execution, _camera_matches_script
+from utils.camera_loader import (load_all_pending_cameras, load_cameras_for_execution, _camera_matches_script,
+                                 camera_name_matches)
 from utils.db_client import rtsp_server_tag
 
 
@@ -229,7 +230,7 @@ GST_PIPELINE_TEMPLATE = os.environ.get(
 # Dec 2026: tablet too - it registers the desk tablets from a frame every 5 s at the start of the exam and checks them
 # over a 1-min burst at the end (tablet_det.wants() picks the frames; the rest are not run through the model).
 # Dec 2026: chair_seat too - its seat-exit timer needs a frame every few seconds (chair_seat_det.wants() picks them).
-CONTINUOUS_SCRIPTS = {s.strip() for s in os.environ.get("CONTINUOUS_SCRIPTS", "monitor_tamper,tablet,chair_seat,missing_candidate").split(",")
+CONTINUOUS_SCRIPTS = {s.strip() for s in os.environ.get("CONTINUOUS_SCRIPTS", "monitor_tamper,tablet,chair_seat,missing_candidate,podium,hhmd").split(",")
                       if s.strip()}
 
 # 27 Nov 2026: PROXIMITY_ENGINE=cubicle (unified_detector -> proximity_cubicle_det.py, cubicle_proximity/). Its
@@ -267,6 +268,14 @@ CUBICLE_CAMERAS = {c.strip() for c in os.environ.get("CUBICLE_CAMERAS", "").spli
 TABLET_STEP_S = float(os.environ.get("TABLET_STEP_S", "1"))
 TABLET_PROCS  = max(int(os.environ.get("TABLET_PROCS", "1")), 1)
 
+# Dec 2026: the frisking analytics (frisk_det.py): Podium Identification (podium) and HHMD Identification (hhmd), one
+# YOLOE look for both. Shift sessions give them their own detector process group (YOLOE loaded once there); a camera
+# is offered a frame every FRISK_STEP_S (1 s: the podium rule wants the same person still on it for 3 looks, the wand
+# 2 of 3 looks) and frisk_det.wants() keeps one look per camera for both. Elsewhere they run in the main unified
+# worker on the continuous feed (CONTINUOUS_SCRIPTS).
+FRISK_SCRIPTS = ("podium", "hhmd")
+FRISK_STEP_S = float(os.environ.get("FRISK_STEP_S", "1"))
+FRISK_PROCS  = max(int(os.environ.get("FRISK_PROCS", "1")), 1)
 # Dec 2026: the Chair-Seat analytic (chair_seat_det.py: seat exit + chair rolled out). Shift sessions give it its own
 # detector process group (posture RF-DETR + yolov10x chairs + yolo26m persons loaded once there); a camera is offered a
 # frame every CHAIR_SEAT_STEP_S and chair_seat_det.wants() keeps the ones it needs (a seat sample every 2 s, a chair
@@ -279,8 +288,20 @@ SEAT_SCRIPTS = ("chair_seat", "missing_candidate")
 HLS_HOLD_OPEN_SCRIPTS = {s.strip() for s in os.environ.get("HLS_HOLD_OPEN_SCRIPTS", "chair_seat,missing_candidate").split(",") if s.strip()}
 
 
+def _clip_records(cfg):
+    """21 Dec 2026: True when detection video clips record this HLS camera (pipeline/clip_recorder.py, segment
+    mode: intruder / invigilator cameras, recording switched on). Such a camera is held open on the segment
+    reader and its downloaded segments are written to 1-minute files - no second connection."""
+    try:
+        from clip_recorder import records_camera
+        return records_camera(cfg)
+    except Exception:
+        return False
+
+
 def _hls_hold_open(cfgs):
-    return any(set(c.get("enabled_scripts") or ()) & HLS_HOLD_OPEN_SCRIPTS for c in cfgs)
+    return (any(set(c.get("enabled_scripts") or ()) & HLS_HOLD_OPEN_SCRIPTS for c in cfgs)
+            or any(_clip_records(c) for c in cfgs))
 CHAIR_SEAT_PROCS  = max(int(os.environ.get("CHAIR_SEAT_PROCS", "1")), 1)
 
 # ── Shift session (branch new_architectured_stream, docs/SHARED_STREAM_SESSION_PLAN.md) ──
@@ -1452,6 +1473,8 @@ def _session_group(script):
         return "phone"
     if script == "tablet":
         return "tablet"
+    if script in FRISK_SCRIPTS:                   # one YOLOE look per camera for both: same detector process
+        return "frisk"
     if script in SEAT_SCRIPTS:                    # one seat tracker per camera: same detector process
         return "chair_seat"
     if script == "monitor_tamper":
@@ -1483,6 +1506,8 @@ def _session_interval(script, freq):
         return 1.0 / CUBICLE_FPS                 # continuous feed: the cubicle rules are timed in seconds
     if script == "tablet":
         return TABLET_STEP_S                     # tablet_det.wants() then keeps only the frames it needs
+    if script in FRISK_SCRIPTS:
+        return FRISK_STEP_S                      # frisk_det.wants() keeps one look per camera for podium and hhmd
     if script in SEAT_SCRIPTS:
         return CHAIR_SEAT_STEP_S                 # chair_seat_det.wants() then keeps only the frames it needs
     try:
@@ -1530,9 +1555,10 @@ def _window_parts(sc, w):
     return None, None, None, None
 
 
-def _session_active(classification, conf, now, lead=0.0):
+def _session_active(classification, conf, now, lead=0.0, camera_name=""):
     """{script: freq} of the analytics with a window open now (or opening within `lead` s)
-    whose camera types match this camera. Two windows of one analytic: the shorter freq."""
+    whose camera types match this camera (and its name, for the analytics that need one:
+    camera_loader.SCRIPT_NAME_TOKENS). Two windows of one analytic: the shorter freq."""
     active = {}
     for script, sc in conf.items():
         for w in sc.get("windows") or []:
@@ -1540,6 +1566,8 @@ def _session_active(classification, conf, now, lead=0.0):
             if s0 is None or e0 is None or not (s0 - lead <= now <= e0):
                 continue
             if not _camera_matches_script(classification, script, wc or None):
+                continue
+            if not camera_name_matches(script, camera_name):
                 continue
             try:
                 f = float(wf) if wf else None
@@ -1554,8 +1582,9 @@ class _CameraSchedule:
     """When each active analytic next looks at one camera (see _session_interval), adjusted by
     the detectors' feedback (confirm / hold) and load factor."""
 
-    def __init__(self, label, cls, conf_src, fb, slot, shard):
+    def __init__(self, label, cls, conf_src, fb, slot, shard, camera_name=""):
         self.label, self.cls, self.conf_src, self.fb, self.shard = label, cls, conf_src, fb, shard
+        self.camera_name = camera_name
         self.idx = fb["idx"]
         self.base = slot * len(self.idx)
         self.next_due = {}
@@ -1568,7 +1597,7 @@ class _CameraSchedule:
     def plan(self, now):
         """({detector group: [scripts]}, {script: cooldown}) to serve with a frame taken now, or None."""
         fb, base, next_due = self.fb, self.base, self.next_due
-        active = _session_active(self.cls, self.conf_src.get(), now)
+        active = _session_active(self.cls, self.conf_src.get(), now, camera_name=self.camera_name)
         for s in list(next_due):
             if s not in active:
                 del next_due[s]                  # window closed: re-phased if it opens again
@@ -1660,7 +1689,7 @@ def session_producer(cfg, queues, session_file, slot, fb):
     shard        = slot                    # each detector group takes slot % its number of processes
     failures     = 0
 
-    sched        = _CameraSchedule(label, cls, conf_src, fb, slot, shard)
+    sched        = _CameraSchedule(label, cls, conf_src, fb, slot, shard, camera_name=cfg.get("camera_name") or "")
 
     def backoff():
         nonlocal failures
@@ -1771,11 +1800,43 @@ def _host_free_mem_gb():
 
 # Detector process kinds of a shift session (see _session_group).
 # The cubicle and tablet processes start only when an exam's session has one of their analytics (ensure_workers).
-_SESSION_GROUPS = ("person", "phone", "monitor", "cubicle", "tablet", "chair_seat")
+_SESSION_GROUPS = ("person", "phone", "monitor", "cubicle", "tablet", "chair_seat", "frisk")
 # Analytics with a continuous feed that must never be held after an alert (the cubicle rules need every frame).
 _CUBICLE_SET = set(CUBICLE_CODES)
 # Analytics that keep per-camera state over the shift and pick their own frames: no hold, no confirm frames.
-_SELF_PACED = {"tablet", "chair_seat", "missing_candidate"}
+_SELF_PACED = {"tablet", "chair_seat", "missing_candidate", "podium", "hhmd"}
+
+
+# ── Exam -> worker stored assignment (app/fleet_assign.py) ────────────────────────────────────
+# With FLEET_ASSIGNED=1 and a stored assignment for this job's slot, a running job checks the slot's
+# version every FLEET_VERSION_CHECK_S and re-reads its cameras when it changed (cameras moved to or
+# away from this worker), instead of waiting for the next periodic refresh. Off = None = no change.
+FLEET_VERSION_CHECK_S = float(os.environ.get("FLEET_VERSION_CHECK_S", "10"))
+
+
+def _fleet_slot():
+    m = re.match(r"^\d{4}-\d{2}-\d{2}", os.environ.get("ASSIGNMENT_DATE", "").strip())
+    return (os.environ.get("EXAM_ID", "").strip(), m.group(0) if m else None,
+            os.environ.get("SHIFT_ID", "").strip(), os.environ.get("LINK_TYPE", "").strip().upper())
+
+
+def _fleet_version():
+    """Current version of this job's stored assignment, or None (feature off / not assigned)."""
+    if os.environ.get("FLEET_ASSIGNED", "0").strip().lower() not in ("1", "true", "yes", "on"):
+        return None
+    try:
+        try:
+            from app.fleet_assign import current_version
+        except ImportError:
+            root_dir = os.path.abspath(os.path.join(BASE_DIR, "..", "..", ".."))
+            if root_dir not in sys.path:
+                sys.path.append(root_dir)
+            from app.fleet_assign import current_version
+        exam_id, date, shift_id, lt = _fleet_slot()
+        return current_version(exam_id, date, shift_id, lt)
+    except Exception as e:
+        logger.debug(f"[fleet] version check failed: {e}")
+        return None
 
 
 def run_rtsp_session(exam_id, shift_id):
@@ -1786,9 +1847,14 @@ def run_rtsp_session(exam_id, shift_id):
     camera; phone; monitor) so a slow model never holds up the others."""
     conf_watch = _SessionConfig(SESSION_FILE)
     pool = _session_camera_pool(exam_id, shift_id)
-    if not pool:
+    fleet_v = _fleet_version()
+    fleet_checked = time.time()
+    if not pool and fleet_v is None:
         logger.info("[session] no accessible cameras for this exam — nothing to stream")
         return
+    if fleet_v is not None:
+        logger.info(f"[session] stored camera assignment v{fleet_v}: {len(pool)} cameras for this worker "
+                    f"(re-checked every {FLEET_VERSION_CHECK_S:g}s)")
     pool_at = time.time()
     servers = set()
     for c in pool.values():
@@ -1809,7 +1875,8 @@ def run_rtsp_session(exam_id, shift_id):
                + [f"monitor-{k + 1}" for k in range(n_monitor)]
                + [f"cubicle-{k + 1}" for k in range(CUBICLE_PROCS)]
                + [f"tablet-{k + 1}" for k in range(TABLET_PROCS)]
-               + [f"chair_seat-{k + 1}" for k in range(CHAIR_SEAT_PROCS)])
+               + [f"chair_seat-{k + 1}" for k in range(CHAIR_SEAT_PROCS)]
+               + [f"frisk-{k + 1}" for k in range(FRISK_PROCS)])
     qs = {name: mp.Queue(maxsize=SESSION_QUEUE_SIZE) for name in q_names}
     fb = {
         "idx": idx,
@@ -1899,14 +1966,28 @@ def run_rtsp_session(exam_id, shift_id):
                 logger.info("[session] every analytic window has ended — closing the session")
                 break
             ensure_workers(conf)
-            if now - pool_at >= SESSION_CAMERA_REFRESH_S:
+            fleet_changed = False
+            if fleet_v is not None and now - fleet_checked >= FLEET_VERSION_CHECK_S:
+                fleet_checked = now
+                v = _fleet_version()
+                if v is not None and v != fleet_v:
+                    fleet_changed, fleet_v = True, v
+            if fleet_changed or now - pool_at >= SESSION_CAMERA_REFRESH_S:
                 fresh = _session_camera_pool(exam_id, shift_id)
-                if fresh:
+                if fresh or fleet_changed:
+                    if fleet_changed:
+                        gone = [k for k in producers if k not in fresh]
+                        for k in gone:                     # moved to another worker: close at once
+                            stop_producer(k); closed += 1
+                        logger.info(f"[session] stored assignment v{fleet_v}: {len(fresh)} cameras now "
+                                    f"(+{len([k for k in fresh if k not in pool])} gained, -{len([k for k in pool if k not in fresh])} lost, "
+                                    f"{len(gone)} open streams closed)")
                     pool, pool_at = fresh, now
             # cameras some analytic needs now (or within the open lead), most-needed first
             wanted = []
             for key, cam in pool.items():
-                n = len(_session_active(cam.get("classification") or "", conf, now, SESSION_OPEN_LEAD_S))
+                n = len(_session_active(cam.get("classification") or "", conf, now, SESSION_OPEN_LEAD_S,
+                                        camera_name=cam.get("camera_name") or ""))
                 if n:
                     wanted.append((n, key))
                     last_needed[key] = now
@@ -2172,7 +2253,7 @@ def run_rtsp_pipeline(camera_group, max_concurrent=MAX_CONCURRENT, unified=None)
     if PROXIMITY_CUBICLE and not unified and "proximity" in unique_scripts:
         logger.warning("PROXIMITY_ENGINE=cubicle needs UNIFIED_DETECTOR=1; proximity runs the per-script "
                        "close_proximity worker on this run")
-    _unified_only = {"phone_tablet", "proximity_cubicle", "tablet", "chair_seat", "missing_candidate"} & set(unique_scripts)
+    _unified_only = {"phone_tablet", "proximity_cubicle", "tablet", "chair_seat", "missing_candidate", "podium", "hhmd"} & set(unique_scripts)
     if _unified_only and not unified:
         logger.error(f"{sorted(_unified_only)} run only with UNIFIED_DETECTOR=1 - NOT running them on this run")
 
@@ -2617,6 +2698,8 @@ UNIFIED_SCRIPTS = {
     # Dec 2026 (Tablet-Integration), unified-only too: phone for tablet exams, the cubicle proximity system chosen
     # per exam, and the exam-tablet audit.
     "phone_tablet", "proximity_cubicle", "tablet",
+    # Dec 2026: frisking - Podium Identification and HHMD Identification (frisk_det.py), unified-only.
+    "podium", "hhmd",
     # Dec 2026: Frequent Chair Exit (chair_seat) and Missing Candidate, one seat tracker, unified-only.
     "chair_seat", "missing_candidate",
 }
@@ -2757,6 +2840,306 @@ def _hls_unified_persistent(cfg, stop_event, unified_queue, side_queues=None, st
             with _hls_unified_stats_lock:
                 _hls_unified_stats["reconnects"] += 1
             stop_event.wait(HLS_PERSIST_RECONNECT_BACKOFF)
+
+
+# 20 Dec 2026: cameras running a seat analytic (chair_seat / missing_candidate) are read segment by segment
+# (workers/hls_segment_reader.py): SEAT_HLS_FPS frames per second of VIDEO, stamped on the stream's own timeline.
+# The wall-clock throttle above keeps ~1 frame per 10 s TCS segment, which the seat tracker reads as lost video.
+# SEAT_HLS_READER=legacy puts those cameras back on _hls_unified_persistent (rollback, no code change).
+SEAT_HLS_READER = os.environ.get("SEAT_HLS_READER", "segment").strip().lower()
+
+
+def _hls_seat_camera(cfg):
+    return ((SEAT_HLS_READER == "segment" and bool(set(cfg.get("enabled_scripts") or ()) & set(SEAT_SCRIPTS)))
+            or _clip_records(cfg))
+
+
+def _hls_unified_segments(cfg, stop_event, unified_queue, side_queues=None, state=None):
+    """Hold one camera for the whole shift through the segment reader. Every frame (SEAT_HLS_FPS) goes to the seat
+    analytics; one every HLS_PERSIST_PUSH_INTERVAL seconds of video also carries the camera's other analytics and
+    its tamper / inversion queues, exactly the feed _hls_unified_persistent gave them."""
+    from tcs_hls_utils import extract_hls_streaming_url
+    from workers.hls_segment_reader import SegmentReader
+
+    ch_no    = cfg.get("ch_no") or cfg.get("camera_no") or cfg.get("camera_id")
+    scripts  = list(cfg.get("enabled_scripts") or [])
+    initial  = cfg.get("cctv_url") or cfg.get("stream_url") or cfg.get("url", "")
+    if not initial or not scripts:
+        return
+    seat = [s for s in scripts if s in SEAT_SCRIPTS]
+    seat_cfg = dict(cfg, enabled_scripts=seat, side_scripts=[])     # in-between frames: seat analytics only
+    base = {"device_id": cfg.get("camera_id", ""), "ch_no": ch_no, "camera_no": ch_no,
+            "exam_id": cfg.get("exam_id", "0"), "shift_id": cfg.get("shift_id") or os.environ.get("SHIFT_ID", "0"),
+            "tc_code": str(cfg.get("tc_code") or cfg.get("TC_CODE") or ""), "source_type": "HLS"}
+    last_full = [None]
+    sink = None
+    if _clip_records(cfg):                                  # record this camera's segments (detection clips)
+        try:
+            from clip_recorder import SegmentSink
+            sink = SegmentSink(base["exam_id"], base["shift_id"], base["tc_code"], ch_no)
+        except Exception as e:
+            logger.warning("[clip] ch%s: recording not started: %s", ch_no, e)
+
+    def on_frame(frame, stamp):
+        full = last_full[0] is None or stamp - last_full[0] >= HLS_PERSIST_PUSH_INTERVAL - 0.05
+        if full:
+            last_full[0] = stamp
+        elif not seat:
+            return                                          # no seat analytic: only the regular frames go on
+        pkt = dict(base, frame=frame, captured_at=stamp, enabled_scripts=scripts if full else seat)
+        if _hls_push(pkt, cfg if full else seat_cfg, unified_queue, side_queues, timeout=0.2):
+            with _hls_unified_stats_lock:
+                _hls_unified_stats["pushed"] += 1
+
+    if sink is not None:
+        from clip_recorder import throttled_resolver
+        resolve = throttled_resolver(extract_hls_streaming_url, initial)   # portal lookups spaced host-wide
+        fps = None if seat else max(1.0 / max(HLS_PERSIST_PUSH_INTERVAL, 1.0), 0.05)
+    else:
+        resolve, fps = (lambda: extract_hls_streaming_url(initial)), None
+    kw = {"on_segment": sink.on_segment} if sink is not None else {}
+    if fps is not None:
+        kw["fps"] = fps
+    reader = SegmentReader(resolve, on_frame, label=f"ch{ch_no}", **kw)
+    with _hls_unified_stats_lock:
+        _hls_unified_stats["streams_live"] += 1
+    try:
+        reader.run(stop_event)
+    except Exception as exc:
+        logger.error("[SegHLS] ch%s: reader stopped: %s", ch_no, exc)
+    finally:
+        with _hls_unified_stats_lock:
+            _hls_unified_stats["streams_live"] -= 1
+        if sink is not None:
+            sink.close()
+
+
+def _hls_persistent_capture(cfg, stop_event, unified_queue, side_queues=None, state=None):
+    """Held-open capture: the segment reader for seat cameras, the grab()/retrieve() loop for the rest."""
+    fn = _hls_unified_segments if _hls_seat_camera(cfg) else _hls_unified_persistent
+    return fn(cfg, stop_event, unified_queue, side_queues, state=state)
+
+
+# ── HLS_CAPTURE=segment: every camera on the segment reader, per-analytic cadence, N detectors (21 Dec 2026) ──
+# Plan: HLS_implementation_plan_20261221.pdf (WP1-WP4). Defaults reproduce today's behaviour exactly:
+# HLS_CAPTURE=legacy (seat cameras segment reader / others grab loop or round-robin) and HLS_DETECTORS=1.
+#   HLS_CAPTURE=segment      every camera of every HLS job held open on the segment reader (never round-robin)
+#   HLS_CADENCE_DEFAULT_S    seconds of video between two pictures for an analytic (default HLS_PERSIST_PUSH_INTERVAL)
+#   HLS_CADENCE_<SCRIPT>_S   one analytic's own cadence, e.g. HLS_CADENCE_PROXIMITY_S=15 (seat analytics: 0 = all)
+#   HLS_CADENCE_SIDE_S       tamper / inversion cadence
+#   HLS_DETECTORS=N          N identical detector processes per job, cameras sharded sticky by weight
+#   HLS_QUEUE_SIZE           queue per detector (default UNIFIED_QUEUE_SIZE)
+#   HLS_SHARD_WEIGHTS        work weight per analytic for the sharding
+#   HLS_DETECTOR_START_GAP_S gap between detector starts (model loads do not overlap)
+#   HLS_MAX_FRAME_AGE_S      detectors drop pictures older than this (0 = off)
+#   HLS_STATS_EVERY_S        pushed / dropped / per-detector log line interval
+#   HLS_SETTINGS_FILE        optional KEY=VALUE file (default results/hls_settings.env) read when a job starts: the
+#                            HLS_* / UNIFIED_GPU_MEMORY_FRACTION keys in it override the container env, so a canary
+#                            is switched on or off per worker without a container recreate (delete the file = off).
+def _load_hls_settings_file():
+    path = os.environ.get("HLS_SETTINGS_FILE") or os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "..", "results", "hls_settings.env")
+    try:
+        with open(path) as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return {}
+    applied = {}
+    for line in lines:
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = (x.strip() for x in line.split("=", 1))
+        if k.startswith("HLS_") or k == "UNIFIED_GPU_MEMORY_FRACTION":
+            os.environ[k] = v
+            applied[k] = v
+    if applied:
+        logger.info("HLS settings file %s: %s", path, applied)
+    return applied
+
+
+_HLS_SETTINGS_APPLIED = _load_hls_settings_file()
+HLS_CAPTURE = os.environ.get("HLS_CAPTURE", "legacy").strip().lower()
+HLS_CADENCE_DEFAULT_S = float(os.environ.get("HLS_CADENCE_DEFAULT_S", str(HLS_PERSIST_PUSH_INTERVAL)))
+HLS_CADENCE_SIDE_S = float(os.environ.get("HLS_CADENCE_SIDE_S", str(HLS_PERSIST_PUSH_INTERVAL)))
+HLS_DETECTORS = max(int(os.environ.get("HLS_DETECTORS", "1") or 1), 1)
+HLS_QUEUE_SIZE = int(os.environ.get("HLS_QUEUE_SIZE", os.environ.get("UNIFIED_QUEUE_SIZE", "256")))
+HLS_SHARD_WEIGHTS = os.environ.get("HLS_SHARD_WEIGHTS", "")
+HLS_DETECTOR_START_GAP_S = float(os.environ.get("HLS_DETECTOR_START_GAP_S", "15"))
+HLS_MAX_FRAME_AGE_S = float(os.environ.get("HLS_MAX_FRAME_AGE_S", "0") or 0)
+HLS_STATS_EVERY_S = float(os.environ.get("HLS_STATS_EVERY_S", "300"))
+
+
+def _hls_cadence(script):
+    """Seconds of video between two pictures for this analytic; 0 = every picture the reader decodes."""
+    v = os.environ.get(f"HLS_CADENCE_{str(script).upper()}_S")
+    if v not in (None, ""):
+        try:
+            return max(float(v), 0.0)
+        except ValueError:
+            pass
+    return 0.0 if script in SEAT_SCRIPTS else HLS_CADENCE_DEFAULT_S
+
+
+def _hls_reader_fps(scripts, sides):
+    """Pictures per second the reader decodes for this camera: as many as its most frequent analytic needs."""
+    cads = [_hls_cadence(s) for s in scripts] + ([HLS_CADENCE_SIDE_S] if sides else [])
+    if not cads or min(cads) <= 0:
+        return None                                    # reader default (SEAT_HLS_FPS, 1 per second)
+    return min(max(1.0 / min(cads), 0.05), 1.0)
+
+
+def _hls_cadence_router(scripts, sides):
+    """on_frame helper: due(stamp) -> (analytics due, side analytics due) on the reader's video timeline, so a gap in
+    the video gives one picture, never a burst."""
+    last = {}
+    cad = {s: _hls_cadence(s) for s in scripts}
+
+    def is_due(name, c, stamp):
+        p = last.get(name)
+        return c <= 0 or p is None or stamp - p >= c - 0.05
+
+    def due(stamp):
+        now_s = [s for s in scripts if is_due(s, cad[s], stamp)]
+        now_side = list(sides) if sides and is_due("__side__", HLS_CADENCE_SIDE_S, stamp) else []
+        for s in now_s:
+            last[s] = stamp
+        if now_side:
+            last["__side__"] = stamp
+        return now_s, now_side
+    return due
+
+
+def _hls_segment_capture(cfg, stop_event, unified_queue, side_queues=None, state=None):
+    """HLS_CAPTURE=segment: hold one camera for the whole job on the segment reader (every segment downloaded, also
+    recorded for the detection clips when the camera is recorded) and push a picture only when one of its analytics
+    is due (_hls_cadence). With the default cadences the packets equal the legacy segment path."""
+    from tcs_hls_utils import extract_hls_streaming_url
+    from workers.hls_segment_reader import SegmentReader
+
+    ch_no   = cfg.get("ch_no") or cfg.get("camera_no") or cfg.get("camera_id")
+    scripts = list(cfg.get("enabled_scripts") or [])
+    sides   = list(cfg.get("side_scripts") or [])
+    initial = cfg.get("cctv_url") or cfg.get("stream_url") or cfg.get("url", "")
+    if not initial or not (scripts or sides):
+        return
+    base = {"device_id": cfg.get("camera_id", ""), "ch_no": ch_no, "camera_no": ch_no,
+            "exam_id": cfg.get("exam_id", "0"), "shift_id": cfg.get("shift_id") or os.environ.get("SHIFT_ID", "0"),
+            "tc_code": str(cfg.get("tc_code") or cfg.get("TC_CODE") or ""), "source_type": "HLS"}
+    due = _hls_cadence_router(scripts, sides)
+    sink = None
+    if _clip_records(cfg):
+        try:
+            from clip_recorder import SegmentSink
+            sink = SegmentSink(base["exam_id"], base["shift_id"], base["tc_code"], ch_no)
+        except Exception as e:
+            logger.warning("[clip] ch%s: recording not started: %s", ch_no, e)
+
+    def on_frame(frame, stamp):
+        if _frame_archive is not None:
+            _frame_archive(cfg, frame)                 # 15-min slot frame for the archive (cheap once stored)
+        now_s, now_side = due(stamp)
+        if not (now_s or now_side):
+            return
+        pkt = dict(base, frame=frame, captured_at=stamp, enabled_scripts=now_s)
+        if _hls_push(pkt, dict(cfg, enabled_scripts=now_s, side_scripts=now_side), unified_queue, side_queues,
+                     timeout=0.2):
+            with _hls_unified_stats_lock:
+                _hls_unified_stats["pushed"] += 1
+
+    try:                                               # portal lookups spaced host-wide (TCS refuses bursts)
+        from clip_recorder import throttled_resolver
+        resolve = throttled_resolver(extract_hls_streaming_url, initial)
+    except Exception:
+        resolve = lambda: extract_hls_streaming_url(initial)   # noqa: E731
+    kw = {"on_segment": sink.on_segment} if sink is not None else {}
+    fps = _hls_reader_fps(scripts, sides)
+    if fps is not None:
+        kw["fps"] = fps
+    reader = SegmentReader(resolve, on_frame, label=f"ch{ch_no}", **kw)
+    with _hls_unified_stats_lock:
+        _hls_unified_stats["streams_live"] += 1
+    try:
+        reader.run(stop_event)
+    except Exception as exc:
+        logger.error("[SegHLS] ch%s: reader stopped: %s", ch_no, exc)
+    finally:
+        with _hls_unified_stats_lock:
+            _hls_unified_stats["streams_live"] -= 1
+        if sink is not None:
+            sink.close()
+
+
+class _HlsCameraSet:
+    """HLS_CAPTURE=segment: one capture thread per camera, started / stopped one camera at a time, so a camera-list
+    change touches only the changed cameras (no restart of every stream, no burst of portal lookups)."""
+
+    def __init__(self, capture_fn, extra_args, label="UnifiedHLS"):
+        self.capture_fn, self.extra_args, self.label = capture_fn, tuple(extra_args), label
+        self.running = {}                               # key -> (stop event, thread)
+        self._lock = threading.Lock()
+
+    def _run(self, cfg, ev):
+        try:
+            self.capture_fn(cfg, ev, *self.extra_args)
+        except Exception as e:
+            logger.error("[%s] ch%s capture crashed: %s", self.label, _cam_key(cfg), e)
+
+    def start(self, cfg):
+        k = _cam_key(cfg)
+        self.stop(k)
+        ev = threading.Event()
+        t = threading.Thread(target=self._run, args=(cfg, ev), name=f"seg-{k}", daemon=True)
+        with self._lock:
+            self.running[k] = (ev, t)
+        t.start()
+
+    def start_many(self, cfgs, stop_event=None, gap=None):
+        from workers.hls_scheduler import HLS_RR_STAGGER
+        gap = HLS_RR_STAGGER if gap is None else gap
+        for c in cfgs:
+            if stop_event is not None and stop_event.is_set():
+                return
+            self.start(c)
+            if gap:
+                time.sleep(gap)
+
+    def stop(self, key):
+        with self._lock:
+            item = self.running.pop(key, None)
+        if item is not None:
+            item[0].set()
+
+    def stop_all(self):
+        with self._lock:
+            items = list(self.running.values())
+            self.running.clear()
+        for ev, _ in items:
+            ev.set()
+
+    def keys(self):
+        with self._lock:
+            return set(self.running)
+
+
+def _hls_stats_loop(stop_event, router=None, label="UnifiedHLS", every=None):
+    """WP1: every HLS_STATS_EVERY_S log pictures pushed / dropped (queue full) and streams live, per detector too."""
+    every = HLS_STATS_EVERY_S if every is None else every
+    if every <= 0:
+        return
+    prev = {"pushed": 0, "dropped": 0}
+    while not stop_event.wait(every):
+        with _hls_unified_stats_lock:
+            pushed, dropped, live = (_hls_unified_stats["pushed"], _hls_unified_stats["dropped"],
+                                     _hls_unified_stats["streams_live"])
+        dp, dd = pushed - prev["pushed"], dropped - prev["dropped"]
+        prev.update(pushed=pushed, dropped=dropped)
+        line = (f"[{label}] last {every:.0f}s: pushed {dp}, dropped {dd} ({100.0 * dd / max(dp + dd, 1):.1f}%), "
+                f"streams live {live}")
+        if router is not None and hasattr(router, "take_stats"):
+            parts = [f"det{i + 1} {p}/{d}/q{b}" for i, (p, d, b) in enumerate(router.take_stats())]
+            line += " — per detector pushed/dropped/backlog: " + ", ".join(parts)
+        logger.info(line)
 
 
 def _hls_cubicle_capture(cfg, stop_event, queue):
@@ -2970,7 +3353,7 @@ def _hls_collapse(camera_group, served_unified=None, served_side=None):
 
 
 def _hls_capture_supervisor(configs, reload_fn, stop_event, unified_queue, side_queues,
-                            served_unified, served_side, label="UnifiedHLS", interval=None):
+                            served_unified, served_side, label="UnifiedHLS", interval=None, shards=None):
     """Runs the HLS capture and, every `interval` seconds, re-reads the job's cameras. A camera that
     is new, or newly eligible for another analytic, restarts ONLY the capture layer with the merged
     camera list; the detector workers, their queues and per-camera state are untouched. Cameras that
@@ -2984,7 +3367,11 @@ def _hls_capture_supervisor(configs, reload_fn, stop_event, unified_queue, side_
     def start(cfgs):
         hold = _hls_hold_open(cfgs)
         persistent = hold or (not HLS_RR_ENABLED) or len(cfgs) <= HLS_RR_POOL_SIZE
-        fn = _hls_unified_persistent if persistent else _hls_unified_capture
+        fn = _hls_persistent_capture if persistent else _hls_unified_capture
+        if persistent:
+            n_seat = sum(1 for c in cfgs if _hls_seat_camera(c))
+            logger.info("[%s] seat cameras on the segment reader: %d of %d (SEAT_HLS_READER=%s)",
+                        label, n_seat, len(cfgs), SEAT_HLS_READER)
         run_stop = threading.Event()
         t = threading.Thread(target=run_hls_cameras, args=(cfgs, run_stop, fn),
                              kwargs={"label": label, "extra_args": (unified_queue, side_queues),
@@ -2992,19 +3379,56 @@ def _hls_capture_supervisor(configs, reload_fn, stop_event, unified_queue, side_
         t.start()
         return run_stop, t
 
+    segment = HLS_CAPTURE == "segment"
+    cams = _HlsCameraSet(_hls_segment_capture, (unified_queue, side_queues), label) if segment else None
     current = {_cam_key(c): c for c in configs}
-    run_stop, t = start(list(current.values())) if current else (None, None)
-    while not stop_event.wait(interval):
+    if shards is not None:
+        shards.assign(list(current.values()))
+    if segment:
+        logger.info("[%s] HLS_CAPTURE=segment: %d cameras on the segment reader, changed cameras restart alone",
+                    label, len(current))
+        run_stop, t = None, None
+        threading.Thread(target=cams.start_many, args=(list(current.values()), stop_event), daemon=True).start()
+    else:
+        run_stop, t = start(list(current.values())) if current else (None, None)
+    fleet_v = _fleet_version()
+    tick = min(interval, FLEET_VERSION_CHECK_S) if fleet_v is not None else interval
+    last_full = time.time()
+    while not stop_event.wait(tick):
+        fleet_changed = False
+        if fleet_v is not None:
+            v = _fleet_version()
+            if v is not None and v != fleet_v:
+                fleet_changed, fleet_v = True, v
+            if not fleet_changed and time.time() - last_full < interval:
+                continue
+        last_full = time.time()
         try:
             fresh, _ = _hls_collapse(reload_fn(), served_unified, served_side)
         except Exception as e:
             logger.warning("[%s refresh] camera re-read failed: %s", label, e)
             continue
+        removed = []
+        if fleet_changed:
+            # cameras moved to another worker: drop them (an inaccessible camera of OURS stays, as before)
+            try:
+                from app.fleet_assign import my_camera_ids
+                exam_id, date, shift_id, lt = _fleet_slot()
+                mine = my_camera_ids(exam_id, date, shift_id, lt)
+            except Exception as e:
+                logger.warning("[%s refresh] stored assignment read failed: %s", label, e)
+                mine = None
+            if mine is not None:
+                removed = [k for k, c in current.items()
+                           if str(c.get("camera_id_pk", "")).isdigit() and int(c["camera_id_pk"]) not in mine]
+                for k in removed:
+                    current.pop(k, None)
+            logger.info("[%s refresh] stored assignment v%s: %d camera(s) moved away", label, fleet_v, len(removed))
         have, new = sig(list(current.values())), sig(fresh)
         added = [k for k in new if k not in have]
         widened = [k for k in new if k in have
                    and (set(new[k][0]) - set(have[k][0]) or set(new[k][1]) - set(have[k][1]))]
-        if not added and not widened:
+        if not added and not widened and not removed:
             continue
         for c in fresh:
             k = _cam_key(c)
@@ -3012,11 +3436,33 @@ def _hls_capture_supervisor(configs, reload_fn, stop_event, unified_queue, side_
                 c["enabled_scripts"] = sorted(set(c["enabled_scripts"]) | set(current[k]["enabled_scripts"]))
                 c["side_scripts"] = sorted(set(c["side_scripts"]) | set(current[k]["side_scripts"]))
             current[k] = c
-        logger.info("[%s refresh] %d new camera(s), %d with more analytics -> restarting capture on %d cameras",
-                    label, len(added), len(widened), len(current))
+        if shards is not None:
+            for k in removed:
+                shards.remove(k)
+            shards.assign(list(current.values()))
+        if segment:
+            # only the changed cameras: moved-away ones stop, new ones start, widened ones restart with the new list
+            for k in removed:
+                cams.stop(k)
+            for k in widened:
+                cams.start(current[k])
+            cams.start_many([current[k] for k in added], stop_event)
+            logger.info("[%s refresh] segment mode: %d started, %d restarted (more analytics), %d stopped; %d live",
+                        label, len(added), len(widened), len(removed), len(cams.keys()))
+            try:
+                _per = {sc: sum(1 for c in current.values() if sc in c["enabled_scripts"]) for sc in sorted(served_unified)}
+                _publish_camera_count(len(current), sorted(served_unified), per_analytic=_per)
+            except Exception:
+                pass
+            continue
+        logger.info("[%s refresh] %d new camera(s), %d with more analytics, %d moved away -> restarting capture on %d cameras",
+                    label, len(added), len(widened), len(removed), len(current))
         if run_stop is not None:
             run_stop.set()
             t.join(timeout=60)
+            run_stop, t = None, None
+        if not current:
+            continue
         try:
             _per = {sc: sum(1 for c in current.values() if sc in c["enabled_scripts"]) for sc in sorted(served_unified)}
             _publish_camera_count(len(current), sorted(served_unified), per_analytic=_per)
@@ -3025,11 +3471,13 @@ def _hls_capture_supervisor(configs, reload_fn, stop_event, unified_queue, side_
         run_stop, t = start(list(current.values()))
     if run_stop is not None:
         run_stop.set()
+    if cams is not None:
+        cams.stop_all()
 
 
 def run_hls_pipeline(camera_group, reload_fn=None, job_scripts=None):
     if not (UNIFIED_DETECTOR and UNIFIED_HLS):
-        _unified_only = ({"phone_tablet", "proximity_cubicle", "tablet", "chair_seat", "missing_candidate"}
+        _unified_only = ({"phone_tablet", "proximity_cubicle", "tablet", "chair_seat", "missing_candidate", "podium", "hhmd"}
                          & {c.get("script_code") for c in camera_group})
         if _unified_only:
             logger.error(f"{sorted(_unified_only)} run only with UNIFIED_DETECTOR=1 and UNIFIED_HLS=1 - NOT running "
@@ -3093,18 +3541,53 @@ def run_hls_pipeline(camera_group, reload_fn=None, job_scripts=None):
         _publish_camera_count(len(unified_configs), all_scripts, per_analytic=_per_u,
                               unified={"pairs": len(unified_cams), "distinct": len(unified_configs)})
         unified_queue = None
+        shards = None
         if all_scripts:
-            unified_queue = mp.Queue(maxsize=int(os.environ.get("UNIFIED_QUEUE_SIZE", "256")))
-            p = mp.Process(
-                target=_worker_process_entry,
-                args=("unified_detector", "unified_worker", unified_queue, all_scripts),
-                name="Worker-unified-hls",
-                daemon=True,
-            )
-            p.start()
-            _register_child_process(p)
-            worker_queues.append(unified_queue)
-            logger.info("Started UNIFIED detector worker (pid=%s) for HLS analytics: %s", p.pid, all_scripts)
+            # HLS_DETECTORS=N: N identical detector processes (every model in each), cameras sharded sticky by weight
+            # (workers/hls_shards.py). N=1 and no HLS_MAX_FRAME_AGE_S = exactly the single detector of before.
+            n_det = HLS_DETECTORS
+            det_queues = [mp.Queue(maxsize=HLS_QUEUE_SIZE) for _ in range(n_det)]
+            det_procs = [None] * n_det
+            det_stop = threading.Event()
+
+            def _det_args(k):
+                if n_det == 1 and HLS_MAX_FRAME_AGE_S <= 0:
+                    return ("unified_detector", "unified_worker", det_queues[k], all_scripts)
+                return ("unified_detector", "unified_worker", det_queues[k], all_scripts,
+                        {"name": f"hls-{k + 1}", "max_age_s": HLS_MAX_FRAME_AGE_S})
+
+            def _start_det(k):
+                p = mp.Process(target=_worker_process_entry, args=_det_args(k),
+                               name="Worker-unified-hls" if n_det == 1 else f"Worker-unified-hls-{k + 1}", daemon=True)
+                p.start()
+                _register_child_process(p)
+                det_procs[k] = p
+                logger.info("Started UNIFIED detector worker %d/%d (pid=%s) for HLS analytics: %s",
+                            k + 1, n_det, p.pid, all_scripts)
+
+            for k in range(n_det):
+                _start_det(k)
+                if k + 1 < n_det and HLS_DETECTOR_START_GAP_S > 0:
+                    time.sleep(HLS_DETECTOR_START_GAP_S)      # model loads do not overlap
+            worker_queues.extend(det_queues)
+            if n_det == 1:
+                unified_queue = det_queues[0]
+            else:
+                from workers.hls_shards import ShardMap, ShardRouter, parse_weights, DEFAULT_WEIGHTS
+                shards = ShardMap(n_det, parse_weights(HLS_SHARD_WEIGHTS or DEFAULT_WEIGHTS))
+                shards.assign(unified_configs)
+                unified_queue = ShardRouter(det_queues, shards)
+                logger.info("HLS detectors: %d, cameras per detector %s (sticky, weighted)", n_det, shards.counts())
+
+            def _watch_dets():
+                while not det_stop.wait(5.0):
+                    for k, p in enumerate(det_procs):
+                        if p is not None and not p.is_alive() and not det_stop.is_set():
+                            logger.error("UNIFIED detector worker %d/%d (pid=%s) died (exit %s) - restarting on the "
+                                         "same queue", k + 1, n_det, p.pid, p.exitcode)
+                            _unregister_child_process(p)
+                            _start_det(k)
+            threading.Thread(target=_watch_dets, name="hls-det-watch", daemon=True).start()
 
         # Tamper / inversion: their queue-consuming worker (the same one RTSP uses),
         # fed from the unified capture above instead of opening their own streams.
@@ -3126,18 +3609,25 @@ def run_hls_pipeline(camera_group, reload_fn=None, job_scripts=None):
         from workers.hls_scheduler import run_hls_cameras, HLS_RR_POOL_SIZE, HLS_RR_ENABLED
         # The scheduler holds streams open when every camera fits the pool. Use
         # the persistent capture there and the burst capture when it rotates.
-        hold_open = _hls_hold_open(unified_configs)
-        persistent = hold_open or (not HLS_RR_ENABLED) or len(unified_configs) <= HLS_RR_POOL_SIZE
-        capture_fn = _hls_unified_persistent if persistent else _hls_unified_capture
-        logger.info("HLS UNIFIED capture mode: %s", "PERSISTENT (streams held open)"
-                    if persistent else "ROUND-ROBIN (open/burst/release)")
+        if HLS_CAPTURE == "segment":
+            hold_open, persistent, capture_fn = True, True, _hls_segment_capture
+            logger.info("HLS UNIFIED capture mode: SEGMENT (every camera on the segment reader)")
+        else:
+            hold_open = _hls_hold_open(unified_configs)
+            persistent = hold_open or (not HLS_RR_ENABLED) or len(unified_configs) <= HLS_RR_POOL_SIZE
+            capture_fn = _hls_persistent_capture if persistent else _hls_unified_capture
+            logger.info("HLS UNIFIED capture mode: %s", "PERSISTENT (streams held open)"
+                        if persistent else "ROUND-ROBIN (open/burst/release)")
         stop_event = threading.Event()
+        threading.Thread(target=_hls_stats_loop, args=(stop_event, unified_queue), name="hls-stats",
+                         daemon=True).start()
         if reload_fn is not None and CAMERA_REFRESH_S > 0:
             logger.info("HLS camera refresh: re-reading accessible cameras every %.0fs", CAMERA_REFRESH_S)
             t = threading.Thread(
                 target=_hls_capture_supervisor,
                 args=(unified_configs, reload_fn, stop_event, unified_queue, side_queues,
                       set(all_scripts), set(side_scripts)),
+                kwargs={"shards": shards},
                 daemon=True,
             )
         else:
@@ -3176,6 +3666,10 @@ def run_hls_pipeline(camera_group, reload_fn=None, job_scripts=None):
 
     for t in threads:
         t.join()
+    try:
+        det_stop.set()                         # detectors are about to stop on purpose: no restarts
+    except NameError:
+        pass
     for q in worker_queues:
         try:
             q.put(None)
@@ -3257,6 +3751,8 @@ def main():
             # alive and look again instead of exiting — an exit marks the assignment COMPLETED and the
             # poller never relaunches it. The runner ends the process at the window's end.
             wait_s = min(CAMERA_REFRESH_S, 120.0)
+            if _fleet_version() is not None:
+                wait_s = max(FLEET_VERSION_CHECK_S, 5.0)   # cameras may be assigned to us at any moment
             logger.info(f"No cameras to process yet — re-checking every {wait_s:.0f}s until the window ends")
             while not results and not STOP:
                 for _ in range(int(wait_s)):          # 1 s steps so a stop signal is honoured at once
@@ -3294,6 +3790,7 @@ def main():
             all_hls_cameras.extend(cams)
 
     pipeline_threads = []
+    clip_rec = None
     if all_rtsp_cameras:
         t = threading.Thread(
             target=run_rtsp_pipeline, 
@@ -3317,9 +3814,18 @@ def main():
         t.start()
         pipeline_threads.append(t)
 
-    for t in pipeline_threads: 
+        # 1-minute recordings of these cameras for detection video clips (CLIP_RECORD=1; off by default)
+        try:
+            from clip_recorder import start_recorder
+            clip_rec = start_recorder(all_hls_cameras, exam_id, shift_id, reload_fn=_reload)
+        except Exception as e:
+            logger.warning(f"[clip] recorder not started: {e}")
+
+    for t in pipeline_threads:
         t.join()
-    
+
+    if clip_rec is not None:
+        clip_rec.stop()
     logger.info("MASTER PIPELINE COMPLETED")
     os._exit(0)
 

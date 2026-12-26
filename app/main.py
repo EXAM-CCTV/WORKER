@@ -6,10 +6,11 @@ import time
 import threading
 import heapq
 import shutil
+import tempfile
 import openpyxl
 from openpyxl.styles import Font
 from pydantic import BaseModel
-from datetime import datetime, timedelta, time as dt_time
+from datetime import datetime, timedelta, timezone, time as dt_time
 from functools import lru_cache
 from pathlib import Path
 from urllib.parse import quote
@@ -17,7 +18,7 @@ from typing import Optional, List
 import socketio
 import requests
 import json
-from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi import FastAPI, HTTPException, Request, Response, Header
 from fastapi.responses import FileResponse
 from fastapi.middleware.cors import CORSMiddleware
 from contextlib import asynccontextmanager
@@ -25,7 +26,7 @@ import httpx
 
 from app.config import HTTP_PORT, MAIN_BACKEND_URL, POLL_INTERVAL_MS, SCRIPTS_DIR, WORKER_ID, WORKER_NAME
 from app.logger import logger
-from app.errors import register_error_handlers
+from app.errors import register_error_handlers, AppHTTPException
 from app.log_manager import log_manager
 from app.poller import poller_service, is_main_worker
 from app.gpu_monitor import get_local_gpu_stats_data
@@ -509,7 +510,7 @@ _RTSP_SCRIPT_PREFIXES = {
     "zero_person", "detection", "crowd_zero", "crowd_five", "blindspot",
     "crowd_biometric", "strongroom", "qp_box", "improper_furniture",
     "monitor_tamper", "crowd_five_invigilator", "tablet", "chair_seat",
-    "missing_candidate",
+    "missing_candidate", "podium", "hhmd",
 }
 
 
@@ -1000,6 +1001,17 @@ async def lifespan(app: FastAPI):
     # Start poller (launches this worker's assigned detection executions)
     await poller_service.start()
 
+    # Exam -> worker allocation: heartbeat into fleet_workers (every worker, FLEET_HEARTBEAT=0 = off);
+    # on main with FLEET_ASSIGN_LOOP=1 also the stored-assignment sync loop.
+    try:
+        from app import fleet_assign as _fa
+        _fa.start_heartbeat(lambda: len(getattr(poller_service, "running_scripts", {}) or {}))
+        if os.getenv("FLEET_ASSIGN_LOOP", "0") == "1":
+            from app.fleet_api import sync_loop as _fleet_sync_loop
+            asyncio.create_task(_fleet_sync_loop())
+    except Exception as _e:
+        logger.warning(f"[fleet] not started: {_e}")
+
     global known_detection_files, known_detection_by_date
     # Bulk-load all cameras into memory — eliminates per-request DB queries; reloaded periodically.
     await asyncio.to_thread(_init_camera_index)
@@ -1049,6 +1061,13 @@ app = FastAPI(
     lifespan=lifespan,
     root_path="/cctv_dev"
 )
+
+# Exam -> worker allocation API (/fleet/*)
+try:
+    from app.fleet_api import router as _fleet_router
+    app.include_router(_fleet_router)
+except Exception as _e:                      # never block the server on the new feature
+    logging.getLogger(__name__).warning(f"[fleet] API not mounted: {_e}")
 
 # Error code library: request ids + { success, message, code, title, action, requestId,
 # detail } on every error reply (see app/errors.py).
@@ -1198,6 +1217,139 @@ def serve_rtsp_detection_image(file_path: str):
 def serve_client_detection_image(file_path: str):
     resolved = _safe_resolve(CLIENT_SELECTED_DIR, file_path)
     return FileResponse(resolved, media_type="image/jpeg")
+
+
+# ── Detection video clips (accepted HLS detections; length per detection type: clip_store.lengths_for) ─────────────────
+# Workers record 1-minute chunks of their HLS cameras (pipeline/clip_recorder.py, CLIP_RECORD=1). A clip is
+# cut on request from, in order: this server's own recordings, the recordings on the worker that made the
+# detection (its /recordings/clip route, found by gpu_id in CLIP_WORKERS / LOCAL_IMAGES_WORKERS), or ECHS
+# once ops/worker_clip_transfer.sh has moved the day there. Built clips are cached by uid.
+from app import clip_store  # noqa: E402
+from starlette.background import BackgroundTask  # noqa: E402
+
+_IST = timezone(timedelta(hours=5, minutes=30))
+CLIP_CACHE_DIR = os.getenv("CLIP_CACHE_DIR") or os.path.join(os.path.dirname(clip_store.ROOT), "clip_cache")
+CLIP_READY_DELAY_S = int(os.getenv("CLIP_READY_DELAY_S", "20") or 20)
+_CLIP_WORKERS = {}
+for _pair in (os.getenv("CLIP_WORKERS") or os.getenv("LOCAL_IMAGES_WORKERS", "")).split(","):
+    if "=" in _pair:
+        _k, _v = _pair.split("=", 1)
+        if _k.strip() and _v.strip():
+            _CLIP_WORKERS[_k.strip()] = _v.strip()
+_clip_locks: dict = {}
+_clip_locks_guard = threading.Lock()
+_CLIP_UID_RE = re.compile(r"^[A-Za-z0-9-]{4,64}$")
+_CLIP_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _clip_lock(uid: str) -> threading.Lock:
+    with _clip_locks_guard:
+        if len(_clip_locks) > 5000:
+            _clip_locks.clear()
+        return _clip_locks.setdefault(uid, threading.Lock())
+
+
+def _clip_detection_row(uid: str):
+    """(source, row) for this detection uid, or (None, None)."""
+    conn = _get_connection()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT exam_id, shift_id, tc_code, ch_code, date_time, gpu_id, accepted_by_client, detection_type "
+                        "FROM camera_report_hls WHERE unique_id = %s ORDER BY id DESC LIMIT 1", (uid,))
+            row = cur.fetchone()
+            if row:
+                return "hls", row
+            cur.execute("SELECT accepted_by_client FROM camera_report_rtsp WHERE unique_id = %s LIMIT 1", (uid,))
+            row = cur.fetchone()
+            return ("rtsp", row) if row else (None, None)
+    finally:
+        conn.close()
+
+
+def _clip_from_worker(host: str, params: dict, out_path: str) -> bool:
+    tmp = f"{out_path}.worker-{os.getpid()}-{threading.get_ident()}"
+    try:
+        with requests.get(f"http://{host}/recordings/clip", params=params, stream=True, timeout=(5, 240)) as r:
+            if r.status_code != 200:
+                return False
+            with open(tmp, "wb") as f:
+                for block in r.iter_content(1 << 16):
+                    f.write(block)
+        if os.path.getsize(tmp) == 0:
+            return False
+        os.replace(tmp, out_path)
+        return True
+    except Exception as e:
+        logger.warning(f"[clip] worker {host} clip fetch failed: {e}")
+        return False
+    finally:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+
+
+@app.get("/recordings/clip")
+def recordings_clip(exam: str, date: str, shift: str, ch: str, start: str, end: str):
+    """Worker side: cut [start, end) of camera ch from THIS host's recordings. 404 when it has none."""
+    if not _CLIP_DATE_RE.match(date):
+        raise AppHTTPException("REQUEST_INVALID")
+    try:
+        t0, t1 = datetime.fromisoformat(start), datetime.fromisoformat(end)
+    except ValueError:
+        raise AppHTTPException("REQUEST_INVALID")
+    if not (timedelta(0) < t1 - t0 <= timedelta(minutes=15)):
+        raise AppHTTPException("REQUEST_INVALID")
+    fd, out = tempfile.mkstemp(suffix=".mp4", prefix="clip-")
+    os.close(fd)
+    if not clip_store.clip_from_local(clip_store.ROOT, exam, date, shift, ch, t0, t1, out):
+        os.remove(out)
+        raise AppHTTPException("CLIP_NOT_FOUND")
+    return FileResponse(out, media_type="video/mp4", background=BackgroundTask(os.remove, out))
+
+
+@app.get("/detection-clip/{uid}")
+def detection_clip(uid: str, authorization: Optional[str] = Header(None)):
+    """Main side: the MP4 around an accepted detection (CLIP_BEFORE_S before .. CLIP_AFTER_S after, default
+    90 s each = 3 min). Needs a signed-in user (the Node login JWT, same check as /fleet)."""
+    from app.fleet_api import verify_login
+    verify_login(authorization)
+    if not _CLIP_UID_RE.match(uid):
+        raise AppHTTPException("REQUEST_INVALID")
+    source, row = _clip_detection_row(uid)
+    if row is None:
+        raise AppHTTPException("NOT_FOUND")
+    if int(row.get("accepted_by_client") or 0) != 1:
+        raise AppHTTPException("CLIP_NOT_ACCEPTED")
+    if source != "hls":
+        raise AppHTTPException("CLIP_SOURCE_UNSUPPORTED")
+    try:
+        center = datetime.strptime(str(row["date_time"]).strip(), "%d/%m/%Y %H:%M:%S")
+    except ValueError:
+        raise AppHTTPException("CLIP_NOT_FOUND")
+    start, end = clip_store.window_for(row.get("detection_type"), center)
+    ready_at = end + timedelta(seconds=CLIP_READY_DELAY_S)
+    if datetime.now(_IST).replace(tzinfo=None) < ready_at:
+        raise AppHTTPException("CLIP_NOT_READY",
+                               message=f"The video for this detection will be ready after {ready_at:%H:%M:%S}.")
+
+    out = os.path.join(CLIP_CACHE_DIR, clip_store.cache_name(uid, row.get("detection_type")))
+    with _clip_lock(uid):
+        if not os.path.exists(out):
+            os.makedirs(CLIP_CACHE_DIR, exist_ok=True)
+            exam, shift, ch = row["exam_id"], row["shift_id"], row["ch_code"]
+            date = center.strftime("%Y-%m-%d")
+            gpu = str(row.get("gpu_id") if row.get("gpu_id") is not None else "")
+            host = _CLIP_WORKERS.get(gpu) if gpu not in ("", "0") else None
+            params = {"exam": exam, "date": date, "shift": shift, "ch": ch,
+                      "start": start.isoformat(), "end": end.isoformat()}
+            ok = (clip_store.clip_from_local(clip_store.ROOT, exam, date, shift, ch, start, end, out)
+                  or (host is not None and _clip_from_worker(host, params, out))
+                  or clip_store.clip_from_echs(exam, date, shift, ch, start, end, out))
+            if not ok:
+                logger.info(f"[clip] {uid}: no recording (exam={exam} shift={shift} ch={ch} {start}..{end} gpu={gpu})")
+                raise AppHTTPException("CLIP_NOT_FOUND")
+    return FileResponse(out, media_type="video/mp4")
 
 @app.get("/health")
 async def health_check():
@@ -1634,6 +1786,8 @@ DETECTION_FOLDERS = {
     "furniture":        "improper_furniture_detection",
     "monitor_tamper":   "monitor_tamper_detection",
     "tablet":           "tablet_detection",
+    "podium":           "podium_detection",
+    "hhmd":             "hhmd_detection",
     "chair_seat":       "chair_seat_detection",
     "missing_candidate": "missing_candidate_detection",
     "crowd_five_invigilator": "crowd_five_invigilator_detection",
@@ -1659,6 +1813,8 @@ DETECTION_LABELS = {
     "furniture":        "Improper Furniture",
     "monitor_tamper":   "Monitor Tampering",
     "tablet":           "Tablet Missing",
+    "podium":           "Podium Identification",
+    "hhmd":             "HHMD Identification",
     "chair_seat":       "Frequent Chair Exit",
     "missing_candidate": "Missing Candidate",
     "crowd_five_invigilator": "Crowd < 5 + Invigilator Static",
@@ -2633,19 +2789,6 @@ async def copy_client_detections(payload: ClientDetectionCopyRequest):
                 try:
                     cur.execute(f"SELECT * FROM {table_name} WHERE unique_id = %s LIMIT 1", (item_uid,))
                     row = cur.fetchone()
-
-                    if not row:
-                        cur.execute(
-                            f"""
-                            SELECT * FROM {table_name}
-                            WHERE detection_type = %s
-                              AND (imageurl LIKE %s OR imageurl LIKE %s)
-                            ORDER BY id DESC
-                            LIMIT 1
-                            """,
-                            (folder_name, f"%/{filename}", f"%/{item.relativePath}"),
-                        )
-                        row = cur.fetchone()
 
                     if not row:
                         failed.append({"uid": item.uid, "error": f"uid {item.uid} not found"})

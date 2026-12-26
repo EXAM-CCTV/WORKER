@@ -75,6 +75,8 @@ ROWS_DIR = os.environ.get("CHAIR_SEAT_ROWS_DIR", "") or os.path.join(CONFIG_DIR,
 SEATS_DIR = os.path.join(CONFIG_DIR, "seats")
 K.SAMPLE_S = SAMPLE_S
 MAX_STEP = max(K.MAX_GAP_S, 3 * K.SAMPLE_S)                         # run.MAX_STEP
+# 20 Dec 2026: a longer step between evaluated frames counts as lost video; tunable without a code change.
+MAX_STEP = float(os.environ.get("CHAIR_SEAT_MAX_STEP_S", "0") or 0) or MAX_STEP
 
 # Exam times are India time whatever the container's clock zone is (as tablet_det).
 TZ = datetime.timezone(datetime.timedelta(minutes=float(os.environ.get("CHAIR_SEAT_TZ_OFFSET_MIN", "330"))))

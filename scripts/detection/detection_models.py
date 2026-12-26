@@ -14,6 +14,7 @@ There is no fallback between models: an analytic whose model isn't loaded doesn'
   proximity_cubicle       yolo11m + pose + depth + CLIP role head   proximity_cubicle (and proximity with
                                                 PROXIMITY_ENGINE=cubicle)
   tablet                  OWLv2 tablet detector + yolo11m persons   tablet
+  frisk                   YOLOE yoloe-11l-seg (text prompts, frisk_yoloe_pe.pt)   podium, hhmd
   chair_seat              posture RF-DETR + yolov10x chairs + yolo26m persons   chair_seat
 
 Exam-safety rules every wrapper follows:
@@ -198,6 +199,41 @@ class TabletBackend(_Backend):
         return [dict(dets=model.det(f), persons=r.boxes.xyxy.cpu().numpy().tolist()) for f, r in zip(frames, people)]
 
 
+class FriskBackend(_Backend):
+    """The frisking analytics' model (scripts `podium` and `hhmd`, Dec 2026): YOLOE yoloe-11l-seg, open vocabulary,
+    with the text prompts of frisk/core.NAMES. Their text embeddings are pre-computed in frisk_yoloe_pe.pt (next to
+    the weights, saved with the prompt list), so no text encoder is loaded or downloaded. predict() returns one
+    dict(dets=[(class, [x1, y1, x2, y2], conf)]) per frame (podium / hhmd / gate / person, frisk/core.model_dets);
+    the podium and HHMD rules run in frisk_det."""
+
+    def __init__(self, name, path, batch_size=8):
+        super().__init__(name, path)
+        self.batch_size = batch_size
+        self.pe_path = os.path.join(os.path.dirname(path), "frisk_yoloe_pe.pt")
+
+    def _load(self):
+        import types
+        from ultralytics import YOLOE
+        from frisk import core as C
+        if not os.path.exists(self.pe_path):
+            raise FileNotFoundError(self.pe_path)
+        saved = torch.load(self.pe_path, map_location="cpu")
+        if list(saved["names"]) != list(C.NAMES):
+            raise ValueError(f"{self.pe_path} holds other prompts than frisk/core.NAMES - re-make it")
+        model = YOLOE(self.path)
+        model.set_classes(C.NAMES, saved["pe"])
+        return types.SimpleNamespace(model=model, half=torch.cuda.is_available(), core=C)
+
+    def _predict(self, model, frames):
+        C = model.core
+        out = []
+        for start in range(0, len(frames), self.batch_size):
+            part = frames[start:start + self.batch_size]
+            res = model.model.predict(part, imgsz=C.IMGSZ, conf=C.MIN_CONF, verbose=False, half=model.half)
+            out.extend(dict(dets=C.model_dets(r)) for r in res)
+        return out
+
+
 class ChairSeatBackend(_Backend):
     """The Chair-Seat analytic's models (script `chair_seat`, Dec 2026), as the Chair-Analytics prototype ran them:
       posture_rfdetr  sitting / standing / unsure, RF-DETR Medium 768 px, conf 0.25 (New-System/posture.Posture) - run
@@ -331,6 +367,9 @@ BACKENDS = {
     "proximity_cubicle": CubicleProximityBackend("proximity_cubicle", os.path.join(MODELS_DIR, "yolo11m.pt")),
     # Dec 2026: the tablet detection (script `tablet`): OWLv2 tablet detector + YOLO11m persons.
     "tablet": TabletBackend("tablet", os.path.join(MODELS_DIR, "yolo11m.pt")),
+    # Dec 2026: the frisking analytics (scripts `podium`, `hhmd`): YOLOE with the frisk/core prompts.
+    "frisk": FriskBackend("frisk", os.path.join(MODELS_DIR, "yoloe-11l-seg.pt"),
+                          batch_size=int(os.environ.get("FRISK_BATCH", "8"))),
     # Dec 2026: the Chair-Seat analytic (script `chair_seat`): posture RF-DETR + yolov10x chairs + yolo26m persons.
     # missing_candidate (Missing Candidate) reads the same models through the same seat tracker (model_for).
     "chair_seat": ChairSeatBackend("chair_seat", os.path.join(MODELS_DIR, "posture_rfdetr.pth"),

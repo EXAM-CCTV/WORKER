@@ -70,6 +70,11 @@ if _VRAM_FRACTION and torch.cuda.is_available():
 # Models — each analytic reads the boxes of exactly one model
 # ============================================================
 from detection_models import BACKENDS
+try:
+    from alert_cap import keep_alert          # 23 Dec 2026: per-exam % of alerts to keep (alert_caps.json)
+except Exception:                             # never stop detection because of the cap
+    def keep_alert(*_):
+        return True
 
 CONF_THRESHOLD = 0.45          # base detector confidence; per-rule filters tighten further
 
@@ -126,6 +131,8 @@ def model_for(script):
         return "proximity_cubicle"
     if script == "tablet":
         return "tablet"
+    if script in ("podium", "hhmd"):                  # Dec 2026: frisking analytics (one YOLOE pass for both)
+        return "frisk"
     if script in ("chair_seat", "missing_candidate"):  # Dec 2026: seat analytics (posture + persons [+ chairs])
         return "chair_seat"
     if script == "monitor_tamper":
@@ -182,6 +189,8 @@ _COOLDOWN_DEFAULTS = {
     "phone_tablet": 90,
     "proximity_cubicle": 120,
     "tablet":     0,      # one alert per missing desk tablet, at the check
+    "podium":     0,      # Podium Identification: one alert per podium per 20 s; the module decides
+    "hhmd":       0,      # HHMD Identification: one alert per camera per 20 s; the module decides
     "chair_seat": 120,    # Frequent Chair Exit: the next count of a still-empty seat after this (the Frequency)
     "missing_candidate": 0,   # Missing Candidate: one alert 5 min after the first detection; the module decides
     "strongroom": 180,
@@ -339,10 +348,12 @@ def _save_and_report(frame, *, folder, script_name, device_id, camera_no,
     """Save the annotated detection and report it, using the schema-correct identifier:
        - RTSP: device_id + camera_no  (filename `{dev}_{camera_no}`, report_to_db_rtsp)
        - HLS : ch_code (= camera_no)  (filename `ch{ch_code}`,        report_to_db_hls)
-    Matches the convention used by the per-script workers. The file and the report are written by a writer
-    pool (see SAVE_THREADS), not by the caller."""
-    global _save_pool
+    The file and the report are written by a writer pool (see SAVE_THREADS), not by the caller.
+    Matches the convention used by the per-script workers."""
+    if not keep_alert(exam_id, shift_id, script_name):
+        return
     ts = time.strftime("%Y%m%d_%H%M%S")
+    global _save_pool
     uid = str(uuid.uuid4())
     # Event of the alert (invigilator: static_person / no_targets) sits in the name, after the gpu token,
     # where the Detections list reads it; empty for every other script, so their names do not change.
@@ -558,6 +569,10 @@ STATEFUL_SPEC = {
     "proximity_cubicle": ("proximity_cubicle_det", "proximity_detection"),
     # The exam-tablet audit: register the desk tablets at the start, TABLET_MISSING at the check (tablet_det.py).
     "tablet": ("tablet_det", "tablet_detection"),
+    # Dec 2026: frisking analytics on one shared YOLOE look (frisk_det.py): a person standing on the frisking podium
+    # (podium_det.py) and a handheld metal detector in a person's hand (hhmd_det.py).
+    "podium": ("podium_det", "podium_detection"),
+    "hhmd": ("hhmd_det", "hhmd_detection"),
     # Dec 2026: Chair-Seat - a candidate leaving the seat (seat_exit) and a seated candidate's chair rolled out of its
     # place (chair_moved, cameras with row lines only), chair_seat_det.py.
     "chair_seat": ("chair_seat_det", "chair_seat_detection"),
@@ -634,7 +649,8 @@ def _posture_boxes(result):
 
 # Stateful analytics that pick their own frames: before the model pass, module.wants(camera key, t) says whether
 # this camera needs the model now (tablet: every 5 s while registering / checking, every 2 min in between).
-_WANTS_MODULE = {"tablet": "tablet_det", "chair_seat": "chair_seat_det", "missing_candidate": "chair_seat_det"}
+_WANTS_MODULE = {"tablet": "tablet_det", "chair_seat": "chair_seat_det", "missing_candidate": "chair_seat_det",
+                 "podium": "frisk_det", "hhmd": "frisk_det"}
 _wants_fns = {}
 
 
@@ -930,7 +946,9 @@ def unified_worker(frame_queue, scripts=None, session=None, only=None):
                 backlog = "?"
             extra = ""
             if sess:
-                extra = f" — stale dropped {stale}, load x{sess['load'][sess['load_i']]:.2f}"
+                extra = f" — stale dropped {stale}"
+                if sess.get("load") is not None and sess.get("load_i") is not None:
+                    extra += f", load x{sess['load'][sess['load_i']]:.2f}"
                 stale = 0
             logger.info(f"{tag} last {elapsed:.0f}s — queue backlog {backlog}{extra} — " + "; ".join(parts))
             stats.clear(); last_stats = time.time()

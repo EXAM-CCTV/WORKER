@@ -101,6 +101,18 @@ CATALOG: dict[str, dict[str, Any]] = {
     "DETECTION_UPDATE_FAILED": {"status": 500, "title": "Update failed",
                                 "message": "This detection couldn't be updated.",
                                 "action": "Try again. If it keeps happening, share the reference code with support."},
+    "CLIP_NOT_ACCEPTED": {"status": 403, "title": "Video not available",
+                          "message": "Video is available only for accepted detections.",
+                          "action": "Accept the detection first, then play its video."},
+    "CLIP_NOT_READY": {"status": 425, "title": "Video not ready yet",
+                       "message": "The video for this detection is still being recorded.",
+                       "action": "Try again in a couple of minutes."},
+    "CLIP_SOURCE_UNSUPPORTED": {"status": 404, "title": "Video not available",
+                                "message": "Video is recorded only for HLS cameras for now.",
+                                "action": "Use the detection image for this camera."},
+    "CLIP_NOT_FOUND": {"status": 404, "title": "Video not available",
+                       "message": "No recording was found for the time of this detection.",
+                       "action": "The camera may not have been recorded then. Use the detection image."},
 }
 
 _CODE_FOR_STATUS = {

@@ -9,6 +9,7 @@ Vision classification scripts use get_hls_cameras() / get_rtsp_cameras() directl
 """
 
 import logging
+import os
 from datetime import date
 
 from utils.db_client import get_hls_cameras_accessible, get_rtsp_cameras_accessible
@@ -94,6 +95,11 @@ SCRIPT_CLASSIFICATION_MAP = {
     "proximity_cubicle": ["computer lab", "inside classroom"],
     # Exam tablet left its desk (tablet_det.py) -> rooms where candidates sit with tablets
     "tablet":          ["computer lab", "inside classroom"],
+    # Dec 2026: frisking at the gate - candidate on the podium / hand-held metal detector (frisk_det.py). The sheet
+    # puts the frisking cameras under Entry/Exit or Outside (CCE 20-Dec-2026: 9 + 14 of them); matched against the
+    # sheet's Camera Category even when the assignment names no camera types (CATEGORY_FIRST_SCRIPTS).
+    "podium":          ["Entry/Exit", "Outside"],
+    "hhmd":            ["Entry/Exit", "Outside"],
     # Dec 2026: Frequent Chair Exit / Missing Candidate - seated candidates leaving their seat (chair_seat_det.py)
     "chair_seat":      ["computer lab", "inside classroom"],
     "missing_candidate": ["computer lab", "inside classroom"],
@@ -112,7 +118,7 @@ CLASSIFICATION_ALIASES = {
     "server room":   ["server room", "strong room"],
     "entry/exit":    ["entry"],          # matches "Entry" and "Entry/Exit"
     "entry exit":    ["entry"],
-    "outside":       ["outside area", "outdoor scene", "parking lot", "outside lab"],
+    "outside":       ["outside area", "outdoor scene", "parking lot", "outside lab", "outside"],
 }
 
 # The client's sheet gives every HLS camera a category (the "Camera Category" column). When the
@@ -122,6 +128,30 @@ CLASSIFICATION_ALIASES = {
 # camera got Server Room intruder detection). The vision label is only the fallback when the
 # sheet category is blank or not one of these.
 SHEET_CATEGORIES = {"inside lab", "outside lab", "server room", "entry/exit", "entry exit"}
+
+# Analytics matched against the sheet's category whenever the camera has one, also with no camera types named on the
+# assignment (then their SCRIPT_CLASSIFICATION_MAP default applies): the frisking cameras are told apart by the sheet,
+# not by the vision label (Dec 2026, podium / hhmd). "Outside" counts as a sheet category for them.
+CATEGORY_FIRST_SCRIPTS = {"podium", "hhmd"}
+_CATEGORY_FIRST_CATEGORIES = SHEET_CATEGORIES | {"outside"}
+
+# Analytics that run only on cameras whose NAME says what they watch, on top of the camera-type match. The frisking
+# analytics (podium / hhmd): Entry/Exit and Outside hold ~250 cameras an exam (CCE 20-Dec-2026), of which ~24 film the
+# frisking; the rest would cost the GPU ~10x for nothing. The sheet spells it every way: "FRISK", "FRISKNG", "Frisking",
+# "FRSK Area", "FRIKSING", "Frishking" -> case-insensitive substrings "fris", "frsk", "friks" (FRISK_NAME_TOKENS,
+# comma-separated; empty = no name filter).
+FRISK_NAME_TOKENS = tuple(t.strip().lower() for t in os.environ.get("FRISK_NAME_TOKENS", "fris,frsk,friks").split(",")
+                          if t.strip())
+SCRIPT_NAME_TOKENS = {"podium": FRISK_NAME_TOKENS, "hhmd": FRISK_NAME_TOKENS}
+
+
+def camera_name_matches(script_code, camera_name):
+    """False when the analytic runs only on cameras named for it (SCRIPT_NAME_TOKENS) and this name has none."""
+    tokens = SCRIPT_NAME_TOKENS.get(script_code)
+    if not tokens:
+        return True
+    name = str(camera_name or "").lower()
+    return any(t in name for t in tokens)
 
 
 def _expand_classifications(values):
@@ -209,8 +239,13 @@ def load_cameras_for_execution(execution: dict) -> list:
             
             # Camera types named on the assignment are matched against the sheet's category when it
             # has one (see SHEET_CATEGORIES); otherwise against the vision label, as before.
-            match_label = category if (custom_cls and category.lower() in SHEET_CATEGORIES) else classification
+            if script_code in CATEGORY_FIRST_SCRIPTS and category.lower() in _CATEGORY_FIRST_CATEGORIES:
+                match_label = category
+            else:
+                match_label = category if (custom_cls and category.lower() in SHEET_CATEGORIES) else classification
             if not _camera_matches_script(match_label, script_code, custom_cls):
+                continue
+            if not camera_name_matches(script_code, row.get("camera_name")):
                 continue
 
             cameras.append({
@@ -238,6 +273,8 @@ def load_cameras_for_execution(execution: dict) -> list:
                 continue
 
             if not _camera_matches_script(classification, script_code, custom_cls):
+                continue
+            if not camera_name_matches(script_code, row.get("camera_name")):
                 continue
 
             # id is PRIMARY KEY — guaranteed unique per row
